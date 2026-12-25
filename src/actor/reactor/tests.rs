@@ -4795,6 +4795,54 @@ fn cycle_workspace_windows_scrolling_warps_mouse() {
 }
 
 #[test]
+fn next_and_prev_window_cycle_every_available_member_of_a_stack() {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(4));
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::Stack,
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    let start = WindowId::new(1, 1);
+    reactor.handle_event(Event::WindowServerFocusChanged(start, space, None));
+
+    let step = |apps: &mut Apps, reactor: &mut Reactor, command| {
+        reactor.handle_test_layout_command(command);
+        apps.simulate_until_quiet(reactor);
+        reactor.layout_manager.layout_engine.selected_window(space).unwrap()
+    };
+    let mut order = vec![start];
+    for _ in 0..3 {
+        let next = step(&mut apps, &mut reactor, LayoutCommand::NextWindow);
+        assert!(!order.contains(&next), "{next:?} comes back too early: {order:?}");
+        order.push(next);
+    }
+    assert_eq!(
+        step(&mut apps, &mut reactor, LayoutCommand::NextWindow),
+        start
+    );
+    for expected in [order[3], order[2], order[1], order[0]] {
+        assert_eq!(
+            step(&mut apps, &mut reactor, LayoutCommand::PrevWindow),
+            expected
+        );
+    }
+
+    reactor.handle_event(Event::WindowMinimized(order[1]));
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(
+        step(&mut apps, &mut reactor, LayoutCommand::NextWindow),
+        order[2]
+    );
+    assert_eq!(
+        step(&mut apps, &mut reactor, LayoutCommand::PrevWindow),
+        order[0]
+    );
+}
+
+#[test]
 fn rapid_navigation_dispatches_latest_intent_without_activation_and_ignores_old_focus() {
     let (mut apps, mut reactor) = test_context();
     let space = SpaceId::new(1);

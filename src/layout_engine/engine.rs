@@ -2679,12 +2679,17 @@ impl LayoutEngine {
                 } else if is_floating {
                     self.active_floating_windows_in_workspace(window_store, space)
                 } else {
+                    let system = &self.workspaces[workspace_id].layout_system;
+                    // A stack shows one window at a time, so cycle its hidden members too.
+                    let query = if matches!(system, LayoutSystemKind::Stack(_)) {
+                        WindowQuery::All
+                    } else {
+                        WindowQuery::Visible
+                    };
                     self.filter_active_workspace_windows(
                         window_store,
                         space,
-                        self.workspaces[workspace_id]
-                            .layout_system
-                            .windows(layout, WindowQuery::Visible),
+                        system.windows(layout, query),
                     )
                 };
                 let focus_window = if let Some(idx) =
