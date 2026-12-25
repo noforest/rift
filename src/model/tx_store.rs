@@ -142,6 +142,8 @@ impl WindowTxStore {
         self.0.records.get(id).map(|entry| *entry)
     }
 
+    pub(crate) fn track(&self, id: WindowServerId) { self.0.records.entry(id).or_default(); }
+
     pub fn remove(&self, id: &WindowServerId) { self.0.records.remove(id); }
 
     pub fn clear_target(&self, id: &WindowServerId) {

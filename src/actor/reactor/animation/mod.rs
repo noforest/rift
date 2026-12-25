@@ -627,7 +627,10 @@ impl AnimationManager {
                 occluded.push((cw, wid));
             }
 
-            let write = wsid.and_then(|id| reactor.window_tx_store.get(&id)).unwrap_or_default();
+            let record = wsid.and_then(|id| reactor.window_tx_store.get(&id));
+            // Growing a new tile would show the desktop its neighbours uncover.
+            let new_tile = wsid.is_some() && record.is_none() && !is_floating;
+            let write = record.unwrap_or_default();
             if write.covers(target_frame, current_frame) {
                 continue;
             }
@@ -665,6 +668,7 @@ impl AnimationManager {
                 .with_free_right_edge(free_edge);
             let animated = animate_camera
                 && is_active
+                && !new_tile
                 && !write.needs_full_retry()
                 && !(write.is_interactive_resize() && current_frame.same_as(target_frame));
             let hidden = cover.is_some_and(|(cw, _, _, hides)| {
@@ -2343,6 +2347,41 @@ mod tests {
         assert!(widths.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(widths[4], screen.size.width);
         assert!(!manager.has_work());
+    }
+
+    #[test]
+    fn new_tile_is_placed_at_once_while_its_neighbour_animates() {
+        use super::super::testing::*;
+        use crate::actor::reactor::Event;
+
+        let (mut apps, mut reactor) = test_context();
+        let (space, screen) = (SpaceId::new(1), rect(0., 0., 1000., 800.));
+        // The neighbour already fills its tile, so it never needed a write.
+        let mut window = make_window(1);
+        window.frame = screen;
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, vec![window]);
+        reactor.config.settings.animate = true;
+        let (sender, receiver) = AnimationSender::channel();
+        reactor.animation_tx = Some(sender);
+        let animated = || -> Vec<_> {
+            let messages = receiver.commands.try_iter();
+            messages
+                .filter_map(|message| match message {
+                    Message::Replace(animation) => Some(animation.windows),
+                    _ => None,
+                })
+                .flatten()
+                .map(|window| window.wid)
+                .collect()
+        };
+
+        let (neighbour, opened) = (WindowId::new(1, 1), WindowId::new(2, 1));
+        let launch = apps.make_app(2, make_windows(1));
+        reactor.handle_events(launch);
+        assert_eq!(animated(), [neighbour]);
+        apps.simulate_until_quiet(&mut reactor);
+        reactor.handle_event(Event::WindowDestroyed(neighbour));
+        assert_eq!(animated(), [opened], "later moves must animate");
     }
 
     #[test]

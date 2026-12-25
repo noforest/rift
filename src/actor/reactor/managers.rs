@@ -492,6 +492,12 @@ impl Reactor {
                 update.bounds,
                 &mut occluded,
             );
+            // A window that opened on its tile needed no write, but its next move must animate.
+            for (window, _) in &update.frames {
+                if let Some(id) = self.windows.window(*window).and_then(|w| w.info.sys_id) {
+                    self.window_tx_store.track(id);
+                }
+            }
             any_frame_changed |= changed;
             update.change.layout_changed |= changed && update.presentation != Presentation::Force;
         }
