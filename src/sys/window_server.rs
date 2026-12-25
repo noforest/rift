@@ -44,6 +44,7 @@ thread_local! {
     static TEST_WINDOW_ORDER_QUERY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_WINDOW_SPACES_OVERRIDE: RefCell<HashMap<u32, Vec<u64>>> = RefCell::new(HashMap::default());
     static TEST_WINDOW_ORDERED_IN_OVERRIDE: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::default());
+    static TEST_WINDOW_FRAME_OVERRIDE: RefCell<HashMap<u32, Option<CGRect>>> = RefCell::new(HashMap::default());
     static TEST_CURSOR_LOCATION_OVERRIDE: std::cell::Cell<Option<CGPoint>> = const { std::cell::Cell::new(None) };
 }
 
@@ -605,7 +606,14 @@ pub(crate) fn get_window_frame(id: WindowServerId) -> Option<CGRect> {
 }
 
 #[cfg(test)]
-pub(crate) fn get_window_frame(_id: WindowServerId) -> Option<CGRect> { None }
+pub(crate) fn get_window_frame(id: WindowServerId) -> Option<CGRect> {
+    TEST_WINDOW_FRAME_OVERRIDE.with_borrow(|frames| frames.get(&id.as_u32()).copied().flatten())
+}
+
+#[cfg(test)]
+pub fn set_window_frame_override(id: WindowServerId, frame: Option<CGRect>) {
+    TEST_WINDOW_FRAME_OVERRIDE.with_borrow_mut(|frames| frames.insert(id.as_u32(), frame));
+}
 
 /// The parent and tags are available even when the window is effectively invisible.
 pub(crate) fn window_snapshot(

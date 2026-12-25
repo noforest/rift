@@ -115,3 +115,42 @@ fn an_old_window_that_moves_during_the_hold_stays_held() {
         assert_eq!(writes(&mut apps), [(app(1), false)], "animate: {animate}");
     }
 }
+
+/// Where WindowServer shows a parked window.
+const PARKED: CGRect = CGRect {
+    origin: CGPoint { x: 999., y: 999. },
+    size: SCREEN.size,
+};
+
+/// Switches to app 2 and acknowledges it while WindowServer still shows it at `frame`.
+fn switch_with_window_server_at(frame: CGRect) -> (Apps, Reactor, WindowServerId) {
+    let (mut apps, mut reactor) = one_window_per_workspace(2);
+    let id = reactor.test_window_server_id(app(2));
+    window_server::set_window_frame_override(id, Some(frame));
+    switch(&mut reactor, 1);
+    assert_eq!(writes(&mut apps), [(app(2), true)]);
+    ack(&mut reactor, app(2));
+    (apps, reactor, id)
+}
+
+#[test]
+fn parks_wait_until_window_server_shows_the_new_window() {
+    let (mut apps, mut reactor, id) = switch_with_window_server_at(PARKED);
+    reactor.handle_loop_event(Event::WindowServerMoved);
+    assert_eq!(writes(&mut apps), []);
+
+    window_server::set_window_frame_override(id, Some(SCREEN));
+    reactor.handle_loop_event(Event::WindowServerMoved);
+    assert_eq!(writes(&mut apps), [(app(1), false)]);
+    window_server::set_window_frame_override(id, None);
+}
+
+#[test]
+fn a_window_clamped_to_another_size_has_landed() {
+    for side in [300., 2500.] {
+        let clamped = CGRect::new(SCREEN.origin, CGSize::new(side, side));
+        let (mut apps, _, id) = switch_with_window_server_at(clamped);
+        assert_eq!(writes(&mut apps), [(app(1), false)], "side: {side}");
+        window_server::set_window_frame_override(id, None);
+    }
+}

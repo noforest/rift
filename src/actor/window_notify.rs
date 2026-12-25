@@ -366,8 +366,17 @@ impl Dispatcher {
                     );
                 }
             }
-            CGSEventType::Known(KnownCGSEvent::WindowMoved)
-            | CGSEventType::Known(KnownCGSEvent::WindowResized) => {
+            CGSEventType::Known(KnownCGSEvent::WindowMoved) => {
+                // Moves with a pending write are left out, or an animation would wake the
+                // reactor on every frame.
+                if let (Some(store), Some(id)) = (tx_store, evt.window_id)
+                    && let Some(write) = store.get(&WindowServerId::new(id))
+                    && write.target().is_none()
+                {
+                    events_tx.send(Event::WindowServerMoved);
+                }
+            }
+            CGSEventType::Known(KnownCGSEvent::WindowResized) => {
                 // TODO: suppress move/resize while Mission Control is active
                 let mouse_state = event::get_mouse_state();
                 let Some(window_id) = evt.window_id else {

@@ -196,6 +196,9 @@ pub struct OverviewTarget {
 pub enum Event {
     #[serde(skip)]
     CameraFinished,
+    /// WindowServer moved a window that has no pending write.
+    #[serde(skip)]
+    WindowServerMoved,
     #[serde(skip)]
     OverviewSelectWorkspace {
         display: String,
@@ -1174,6 +1177,10 @@ impl Reactor {
             }
             Event::CameraFinished => {
                 self.commit_presentations();
+                return;
+            }
+            Event::WindowServerMoved => {
+                self.release_parks(Instant::now());
                 return;
             }
             Event::Query(req) => {

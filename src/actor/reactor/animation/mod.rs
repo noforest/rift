@@ -22,6 +22,7 @@ use crate::sys::display_link::DisplayLink;
 use crate::sys::geometry::{CGRectExt, Round, SameAs};
 use crate::sys::power;
 use crate::sys::screen::{ScreenInfo, SpaceId};
+use crate::sys::window_server;
 
 #[derive(Debug)]
 pub struct AnimationSender {
@@ -836,7 +837,7 @@ impl AnimationManager {
                             reactor.window_tx_store.insert_position(wsid, txid, frame);
                         }
                         if let Some(held) = held.as_mut().filter(|_| switching && !park) {
-                            held.reveals.push(wsid);
+                            held.reveals.push((wsid, frame));
                         }
                     }
                 }
@@ -866,17 +867,29 @@ impl AnimationManager {
 }
 
 impl Reactor {
-    /// Sends the held parks once every reveal is over (acknowledged, failed, gone or
-    /// parked again) or the deadline has passed. A park superseded by a later write
-    /// of its window is dropped.
+    /// Sends the held parks once every reveal is over (shown by WindowServer, failed,
+    /// gone or parked again) or the deadline has passed. A park superseded by a later
+    /// write of its window is dropped.
     pub(super) fn release_parks(&mut self, now: Instant) {
         let store = &self.window_tx_store;
-        self.workspace_switch_manager.held_parks.retain(|_, held| {
-            held.reveals.retain(|id| {
-                store.get(id).is_some_and(|write| {
-                    write.target().is_some()
-                        && !held.parks.iter().any(|(_, txid, ..)| *txid == write.txid)
-                })
+        self.workspace_switch_manager.held_parks.retain(|&space, held| {
+            held.reveals.retain_mut(|(id, target)| {
+                let Some(write) = store.get(id) else {
+                    return false;
+                };
+                if let Some(latest) = write.target() {
+                    *target = latest;
+                    return !held.parks.iter().any(|(_, txid, ..)| *txid == write.txid);
+                }
+                // Apps answer before WindowServer applies the move. They also clamp sizes, so
+                // compare centers, except off the screen, where the position is clamped too.
+                let center = target.mid();
+                let screen = self.space_state.screen_by_space(space);
+                !write.needs_full_retry()
+                    && screen.is_some_and(|screen| screen.frame.contains(center))
+                    && window_server::get_window_frame(*id).is_some_and(|frame| {
+                        !frame.contains(center) && !target.contains(frame.mid())
+                    })
             });
             held.parks.retain_mut(|(_, txid, _, frames)| {
                 frames.retain(|(wid, _)| {

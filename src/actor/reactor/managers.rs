@@ -148,7 +148,8 @@ pub struct WorkspaceSwitchManager {
 /// landed so the wallpaper never shows between the two.
 #[derive(Default)]
 pub(super) struct HeldParks {
-    pub(super) reveals: Vec<WindowServerId>,
+    /// Each window to show, with its latest target.
+    pub(super) reveals: Vec<(WindowServerId, CGRect)>,
     pub(super) parks: Vec<(pid_t, TransactionId, FrameMode, Vec<(WindowId, CGRect)>)>,
     pub(super) deadline: Option<Instant>,
 }
