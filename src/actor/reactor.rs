@@ -1045,7 +1045,12 @@ impl Reactor {
         let mut timer = crate::sys::timer::Timer::manual();
         let mut armed_deadline = None;
         loop {
-            let deadline = reactor.borrow().focus.deadline();
+            let deadline = {
+                let reactor = reactor.borrow();
+                let parks = reactor.workspace_switch_manager.held_parks.values();
+                let parks = parks.filter_map(|held| held.deadline);
+                reactor.focus.deadline().into_iter().chain(parks).min()
+            };
             if deadline != armed_deadline {
                 timer.set_next_fire(
                     deadline
@@ -1057,7 +1062,9 @@ impl Reactor {
                 biased;
                 _ = &mut timer, if deadline.is_some() => {
                     armed_deadline = None;
-                    reactor.borrow_mut().expire_focus(Instant::now());
+                    let mut reactor = reactor.borrow_mut();
+                    reactor.expire_focus(Instant::now());
+                    reactor.release_parks(Instant::now());
                     continue;
                 }
                 event = events.recv() => event,
@@ -1430,6 +1437,7 @@ impl Reactor {
         {
             let _ = tx.send(());
         }
+        self.release_parks(Instant::now());
         self.drag_manager.sync_motion_gate();
     }
 

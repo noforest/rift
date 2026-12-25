@@ -5417,6 +5417,10 @@ fn workspace_switch_batches_all_window_positions_with_eui_enabled() {
     reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
     assert_eq!(reactor.layout_calculations.len() - before, 1);
 
+    // The park is sent once the revealed window has landed.
+    for event in apps.simulate_events() {
+        reactor.handle_event(event);
+    }
     let requests = apps.requests();
     assert!(
         requests.iter().any(|req| {
@@ -15113,6 +15117,7 @@ fn display_refresh_reapplies_frames_when_macos_resized_windows_without_notificat
 }
 
 mod claims;
+mod held_parks;
 
 #[test]
 fn indexed_moves_reject_ambiguous_windows_and_prefer_the_command_space() {

@@ -686,7 +686,13 @@ impl AnimationManager {
                 .unwrap_or_default();
             if direct {
                 anim.mark_handled(wid);
-                if let Err(e) =
+                if !is_active
+                    && wsid.is_some()
+                    && let Some(held) = reactor.workspace_switch_manager.held_parks.get_mut(&space)
+                {
+                    let frames = vec![(wid, target_frame)];
+                    held.parks.push((wid.pid, txid, FrameMode::Full, frames));
+                } else if let Err(e) =
                     handle.send(Request::set_window_frame(wid, target_frame, txid, true))
                 {
                     debug!(?wid, ?e, "Failed to send frame request");
@@ -747,9 +753,16 @@ impl AnimationManager {
                 .filter(|wid| Some(*wid) != skip_wid)
                 .collect(),
         );
+        let switching = presentation == Presentation::WorkspaceSwitch;
+        let held_parks = &mut reactor.workspace_switch_manager.held_parks;
+        if switching {
+            held_parks.entry(space).or_default();
+        }
+        // Outside a switch too: an old window that moves during the hold is parked again.
+        let mut held = held_parks.get_mut(&space);
         let active = reactor.layout_manager.layout_engine.workspaces().active_workspace(space);
         let mut per_app: HashMap<
-            (pid_t, bool),
+            (pid_t, bool, bool),
             (Vec<(WindowId, CGRect, bool)>, Vec<(WindowId, CGRect)>),
         > = HashMap::default();
         let mut any_frame_changed = false;
@@ -759,8 +772,9 @@ impl AnimationManager {
             if skip_wid == Some(wid) {
                 continue;
             }
+            let is_active = reactor.windows.workspace_for_window(wid) == active;
             let constrained = bounds.is_some()
-                && reactor.windows.workspace_for_window(wid) == active
+                && is_active
                 && !reactor.layout_manager.layout_engine.is_window_floating(wid);
             let Some(window) = reactor.windows.window_mut(wid) else {
                 continue;
@@ -776,7 +790,9 @@ impl AnimationManager {
                 continue;
             }
             any_frame_changed = true;
-            let (frames, positions) = per_app.entry((wid.pid, constrained)).or_default();
+            // Without a server id, a later write could not supersede a held one.
+            let park = held.is_some() && !is_active && window.info.sys_id.is_some();
+            let (frames, positions) = per_app.entry((wid.pid, constrained, park)).or_default();
             if position_when_same_size && write.covers_size(target.size, current.size) {
                 window.frame_monotonic = CGRect::new(target.origin, current.size);
                 positions.push((wid, target));
@@ -795,7 +811,7 @@ impl AnimationManager {
         } else {
             (1, 0)
         };
-        for ((pid, constrained), (mut frames, positions)) in per_app {
+        for ((pid, constrained, park), (mut frames, positions)) in per_app {
             let Some(app_state) = reactor.apps.get(&pid) else {
                 continue;
             };
@@ -819,7 +835,14 @@ impl AnimationManager {
                         } else {
                             reactor.window_tx_store.insert_position(wsid, txid, frame);
                         }
+                        if let Some(held) = held.as_mut().filter(|_| switching && !park) {
+                            held.reveals.push(wsid);
+                        }
                     }
+                }
+                if park && let Some(held) = &mut held {
+                    held.parks.push((pid, txid, mode, list));
+                    continue;
                 }
                 batches[slot].push((
                     handle.clone(),
@@ -830,8 +853,50 @@ impl AnimationManager {
         for (handle, request) in batches.into_iter().flatten() {
             let _ = handle.send(request);
         }
+        if let Some(held) = held {
+            if switching {
+                // Only for an app that never answers: some apply a move 200 ms late (#659).
+                held.deadline = Some(Instant::now() + Duration::from_millis(300));
+            }
+            reactor.release_parks(Instant::now());
+        }
 
         any_frame_changed
+    }
+}
+
+impl Reactor {
+    /// Sends the held parks once every reveal is over (acknowledged, failed, gone or
+    /// parked again) or the deadline has passed. A park superseded by a later write
+    /// of its window is dropped.
+    pub(super) fn release_parks(&mut self, now: Instant) {
+        let store = &self.window_tx_store;
+        self.workspace_switch_manager.held_parks.retain(|_, held| {
+            held.reveals.retain(|id| {
+                store.get(id).is_some_and(|write| {
+                    write.target().is_some()
+                        && !held.parks.iter().any(|(_, txid, ..)| *txid == write.txid)
+                })
+            });
+            held.parks.retain_mut(|(_, txid, _, frames)| {
+                frames.retain(|(wid, _)| {
+                    let id = self.windows.window(*wid).and_then(|w| w.info.sys_id);
+                    id.and_then(|id| store.get(&id)).is_some_and(|w| w.txid == *txid)
+                });
+                !frames.is_empty()
+            });
+            if !held.parks.is_empty() && !held.reveals.is_empty() && Some(now) < held.deadline {
+                return true;
+            }
+            for (pid, txid, mode, frames) in held.parks.drain(..) {
+                if let Some(app) = self.apps.get(&pid) {
+                    let request =
+                        Request::SetWindowFrames(frames, txid, mode, true, Default::default());
+                    let _ = app.handle.send(request);
+                }
+            }
+            false
+        });
     }
 }
 
