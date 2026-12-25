@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
-use objc2_core_foundation::CGPoint;
+use objc2_core_foundation::{CGPoint, CGRect};
 use tracing::trace;
 
 use super::{Event, Reactor};
@@ -181,6 +181,12 @@ impl FocusState {
     }
 }
 
+/// Windows moved off the screen keep one point on it, which does not count.
+pub(super) fn overlaps(a: &CGRect, b: &CGRect) -> bool {
+    let overlap = a.intersection(b).size;
+    overlap.width > 1. && overlap.height > 1.
+}
+
 impl Reactor {
     pub(super) fn submit_focus(
         &mut self,
@@ -278,7 +284,8 @@ impl Reactor {
         let engine = &self.layout_manager.layout_engine;
         self.window_notify_tx.is_some()
             && !engine.is_window_floating(window)
-            && engine.has_other_active_floating_window(&self.windows, space, window)
+            && (engine.has_other_active_floating_window(&self.windows, space, window)
+                || self.transient_focus.windows.values().any(|t| t.visible && t.space == space))
             && self.windows.window(window).is_some_and(|target| {
                 !engine
                     .workspaces()
@@ -289,10 +296,7 @@ impl Reactor {
                             && !engine.is_window_floating(other)
                             && !self.windows.is_temporarily_unavailable(other)
                             && self.windows.window(other).is_some_and(|other| {
-                                // Columns scrolled off the screen keep one point on it.
-                                let overlap =
-                                    target.frame_monotonic.intersection(&other.frame_monotonic);
-                                overlap.size.width > 1. && overlap.size.height > 1.
+                                overlaps(&target.frame_monotonic, &other.frame_monotonic)
                             })
                     })
             })

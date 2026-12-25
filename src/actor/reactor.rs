@@ -2376,7 +2376,12 @@ impl Reactor {
                     })
                 });
                 let window = window.unwrap();
-                if !self.should_raise_on_mouse_over(window, active_space) {
+                // A window the app just opened can have focus before Rift knows it. Raising a
+                // sibling would hide it.
+                if self.main_window().is_some_and(|main| {
+                    main.pid == window.pid && !self.windows.contains_window(main)
+                }) || !self.should_raise_on_mouse_over(window, active_space)
+                {
                     return Ok(());
                 }
                 let is_main = self.main_window() == Some(window)
@@ -5184,13 +5189,28 @@ impl Reactor {
             return true;
         };
 
-        // Native stacking order matters only if another tracked floating
-        // window could be completely covered by this raise.
+        let engine = &self.layout_manager.layout_engine;
+        let floating = engine.is_window_floating(wid);
+        // A tile must not cover any part of a floating window or dialog. Floating
+        // windows may overlap each other, but never hide one completely.
+        let would_cover = |other: WindowId, state: &WindowState| {
+            let floats = engine.is_window_floating(other)
+                && engine.workspaces().is_window_in_active_workspace(&self.windows, space, other);
+            let dialog = state
+                .info
+                .sys_id
+                .and_then(|id| self.transient_focus.windows.get(&id))
+                .is_some_and(|dialog| dialog.visible);
+            (floats || dialog)
+                && if floating {
+                    candidate_frame.contains_rect(state.frame_monotonic)
+                } else {
+                    focus::overlaps(&candidate_frame, &state.frame_monotonic)
+                }
+        };
+        // Native stacking order matters only if this raise could cover one.
         let could_occlude = self.windows.iter_windows().any(|(other, state)| {
-            other != wid
-                && state.info.sys_id.is_some()
-                && self.layout_manager.layout_engine.is_window_floating(other)
-                && candidate_frame.contains_rect(state.frame_monotonic)
+            other != wid && state.info.sys_id.is_some() && would_cover(other, state)
         });
         if !could_occlude {
             return true;
@@ -5223,15 +5243,7 @@ impl Reactor {
                 continue;
             };
 
-            if !self.layout_manager.layout_engine.is_window_floating(above_wid) {
-                continue;
-            }
-
-            let Some(above_state) = self.windows.window(above_wid) else {
-                continue;
-            };
-            let above_frame = above_state.frame_monotonic;
-            if !candidate_frame.contains_rect(above_frame) {
+            if !self.windows.window(above_wid).is_some_and(|state| would_cover(above_wid, state)) {
                 continue;
             }
 

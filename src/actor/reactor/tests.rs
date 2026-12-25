@@ -7431,6 +7431,77 @@ fn hovering_a_tile_keeps_floating_windows_above_it() {
 }
 
 #[test]
+fn hovering_a_tile_never_covers_part_of_a_float_or_dialog_of_its_app() {
+    for (dialog, beside) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut apps, mut reactor) = test_context();
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+        let info = make_window_info(screen, Some(WindowServerId::new(20001)), "Other", None);
+        apps.make_app_and_settle(&mut reactor, 2, vec![info]);
+        let (tile, float, other) = (WindowId::new(1, 1), WindowId::new(1, 2), WindowId::new(2, 1));
+        if dialog {
+            // Rift tracks an AXDialog but never manages it.
+            let info = &mut reactor.windows.window_mut(float).unwrap().info;
+            info.ax_role = Some("AXWindow".into());
+            info.ax_subrole = Some("AXDialog".into());
+            let info = info.clone();
+            reactor.transient_focus.ax(info.sys_id.unwrap(), float.pid, &info, space);
+        } else {
+            reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, float));
+            reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+        }
+        apps.simulate_until_quiet(&mut reactor);
+        let frame = reactor.windows.window(tile).unwrap().frame_monotonic;
+        let x = if beside { frame.max().x - 1. } else { frame.mid().x };
+        reactor.windows.window_mut(float).unwrap().frame_monotonic =
+            CGRect::new(CGPoint::new(x, frame.origin.y), frame.size);
+        reactor.handle_event(Event::ApplicationGloballyActivated(other.pid));
+        reactor.handle_event(Event::WindowServerFocusChanged(other, space, None));
+        apps.requests();
+        reactor.config.settings.focus_follows_mouse = true;
+
+        let ids = [float, tile].map(|wid| reactor.test_window_server_id(wid));
+        window_server::set_space_window_list_for_connection_override(Some(
+            ids.map(|id| id.as_u32()).to_vec(),
+        ));
+        window_server::set_window_spaces_override(ids[1], Some(vec![1]));
+        reactor.handle_event(Event::MouseMoved(ids[1]));
+        window_server::set_window_spaces_override(ids[1], None);
+        window_server::set_space_window_list_for_connection_override(None);
+        let focused = apps
+            .requests()
+            .iter()
+            .any(|request| matches!(request, Request::Focus(target, ..) if *target == tile));
+        assert_eq!(focused, beside, "dialog: {dialog}");
+    }
+}
+
+#[test]
+fn hovering_a_tile_does_not_cover_a_focused_window_not_discovered_yet() {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+    let (tile, opened) = (WindowId::new(1, 1), WindowId::new(1, 77));
+    reactor.config.settings.focus_follows_mouse = true;
+    reactor.handle_event(Event::ApplicationGloballyActivated(1));
+    let wsid = reactor.test_window_server_id(tile);
+    window_server::set_window_spaces_override(wsid, Some(vec![1]));
+    for (focused, hovered) in [(opened, false), (WindowId::new(1, 2), true)] {
+        reactor.handle_event(Event::WindowServerFocusChanged(focused, space, None));
+        apps.requests();
+        reactor.handle_event(Event::MouseMoved(wsid));
+        let focuses = apps
+            .requests()
+            .iter()
+            .any(|request| matches!(request, Request::Focus(target, ..) if *target == tile));
+        assert_eq!(focuses, hovered);
+    }
+    window_server::set_window_spaces_override(wsid, None);
+}
+
+#[test]
 fn focus_follows_mouse_raise_is_quiet_so_stale_main_window_cannot_switch_workspace() {
     let (mut apps, mut reactor) = test_context();
     let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
