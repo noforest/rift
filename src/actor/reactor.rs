@@ -84,6 +84,10 @@ type Receiver = actor::Receiver<Event>;
 /// own. Some never get one: menu bar agents, or windows Accessibility does not report.
 const MOUSE_FOCUS_LAUNCH_HOLD: Duration = Duration::from_secs(5);
 
+/// How long an app that came forward with no window on screen holds off the pointer: twice what a
+/// cold launch took to show one. It must end, as clicking the desktop never shows any.
+const MOUSE_FOCUS_WINDOW_HOLD: Duration = Duration::from_secs(2);
+
 pub use query::ReactorQueryHandle;
 
 pub(crate) use crate::model::reactor::{AppState, WindowState};
@@ -5126,7 +5130,20 @@ impl Reactor {
                     || (recent || self.window_inventory_manager.in_flight.contains_key(&pid))
                         && self.windows.has_pending_window_for_pid(pid)
             })
+            || self.frontmost_app_awaits_window()
             || self.windows.suppresses_focus_follows_mouse(self.main_window())
+    }
+
+    fn frontmost_app_awaits_window(&self) -> bool {
+        let tracker = &self.main_window_tracker;
+        let workspaces = self.layout_manager.layout_engine.workspaces();
+        tracker.frontmost_since.is_some_and(|at| at.elapsed() < MOUSE_FOCUS_WINDOW_HOLD)
+            && tracker.global_frontmost().is_some_and(|pid| {
+                !self.iter_active_spaces().any(|space| {
+                    let windows = workspaces.windows_in_active_workspace(&self.windows, space);
+                    windows.iter().any(|w| w.pid == pid && self.windows.is_visible_admitted(*w))
+                })
+            })
     }
 
     fn transient_blocks_mouse_focus(&self) -> bool {

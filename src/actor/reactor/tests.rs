@@ -7502,6 +7502,48 @@ fn hovering_a_tile_does_not_cover_a_focused_window_not_discovered_yet() {
 }
 
 #[test]
+fn hovering_a_tile_waits_briefly_for_the_first_window_of_the_frontmost_app() {
+    // (windows of the app, on another workspace, wait is over, the hover focuses the tile)
+    for (windows, parked, expired, hovered) in [
+        (0, false, false, false),
+        (0, false, true, true),
+        (1, false, false, true),
+        (1, true, false, false),
+        (1, true, true, true),
+    ] {
+        let (mut apps, mut reactor) = test_context();
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+        let info = make_window_info(screen, Some(WindowServerId::new(20001)), "Other", None);
+        apps.make_app_and_settle(&mut reactor, 2, vec![info; windows]);
+        if parked {
+            let other = reactor.test_workspace(space, 1);
+            assert!(reactor.assign_test_window_to_workspace(space, WindowId::new(2, 1), other));
+        }
+        reactor.config.settings.focus_follows_mouse = true;
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_event(Event::ApplicationGloballyActivated(2));
+        if expired {
+            reactor.main_window_tracker.frontmost_since =
+                Instant::now().checked_sub(MOUSE_FOCUS_WINDOW_HOLD);
+        }
+        apps.requests();
+
+        let tile = WindowId::new(1, 1);
+        let wsid = reactor.test_window_server_id(tile);
+        window_server::set_window_spaces_override(wsid, Some(vec![1]));
+        reactor.handle_event(Event::MouseMoved(wsid));
+        window_server::set_window_spaces_override(wsid, None);
+        let focused = apps
+            .requests()
+            .iter()
+            .any(|request| matches!(request, Request::Focus(target, ..) if *target == tile));
+        assert_eq!(focused, hovered, "{windows}, {parked}, {expired}");
+    }
+}
+
+#[test]
 fn focus_follows_mouse_raise_is_quiet_so_stale_main_window_cannot_switch_workspace() {
     let (mut apps, mut reactor) = test_context();
     let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
@@ -15590,6 +15632,8 @@ fn ax_dialog_is_unmanaged_and_blocks_mouse_focus_until_hidden() {
     overlay.ignores_mouse_events = true;
     reactor.handle_event(Event::WindowCreated(created, overlay.clone(), None, None));
     assert!(!reactor.windows.is_admitted(created));
+    // The app came forward long ago.
+    reactor.main_window_tracker.frontmost_since = None;
     reactor.handle_event(Event::MouseMoved(reactor.test_window_server_id(target)));
     let (_, plan) = raise_rx.try_recv().expect("click-through overlays must allow hover focus");
     assert_eq!(plan.focus_window.map(|(window, _)| window), Some(target));
@@ -15624,6 +15668,8 @@ fn native_only_transient_appearance_preserves_discovery_and_scopes_hover_cancell
         if background {
             info.pid += 1;
         }
+        // The app came forward long ago.
+        reactor.main_window_tracker.frontmost_since = None;
         reactor.submit_focus(
             FocusPlan {
                 focus_window: Some((main, None)),
