@@ -13,6 +13,7 @@ use super::{Event, Reactor};
 use crate::actor::app::{Quiet, Request, WindowId};
 use crate::actor::window_notify;
 use crate::actor::wm_controller::WmEvent;
+use crate::sys::geometry::CGRectExt;
 use crate::sys::screen::SpaceId;
 
 const QUEUED: u8 = 0;
@@ -71,6 +72,8 @@ impl FocusAuthority {
 pub enum FocusMode {
     AlreadyFocused,
     NativeFirst,
+    /// `NativeFirst` that also leaves the window order alone when it can.
+    NativeInPlace,
     Raise,
 }
 
@@ -107,6 +110,7 @@ pub(super) struct FocusIntent {
     corrected: bool,
     force_raise: bool,
     native_first: bool,
+    in_place: bool,
     warp: Option<CGPoint>,
     pub overview: Option<Instant>,
 }
@@ -233,6 +237,8 @@ impl Reactor {
                     && self.workspace_switch_manager.active_workspace_switch == space
                     && self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
                     && self.window_notify_tx.is_some(),
+                in_place: plan.pointer
+                    && space.is_some_and(|space| self.hover_keeps_floats_above(window, space)),
                 warp,
                 overview: overview.map(|(_, stamp)| stamp),
             });
@@ -263,6 +269,32 @@ impl Reactor {
                 self.windows
                     .window(window)
                     .and_then(|state| self.best_space_for_frame(&state.frame_monotonic))
+            })
+    }
+
+    /// Whether hovering the tile `window` can focus it without a raise, to keep floating
+    /// windows above it. Overlapping tiles and unverifiable focus still need the raise.
+    pub(super) fn hover_keeps_floats_above(&self, window: WindowId, space: SpaceId) -> bool {
+        let engine = &self.layout_manager.layout_engine;
+        self.window_notify_tx.is_some()
+            && !engine.is_window_floating(window)
+            && engine.has_other_active_floating_window(&self.windows, space, window)
+            && self.windows.window(window).is_some_and(|target| {
+                !engine
+                    .workspaces()
+                    .windows_in_active_workspace(&self.windows, space)
+                    .into_iter()
+                    .any(|other| {
+                        other != window
+                            && !engine.is_window_floating(other)
+                            && !self.windows.is_temporarily_unavailable(other)
+                            && self.windows.window(other).is_some_and(|other| {
+                                // Columns scrolled off the screen keep one point on it.
+                                let overlap =
+                                    target.frame_monotonic.intersection(&other.frame_monotonic);
+                                overlap.size.width > 1. && overlap.size.height > 1.
+                            })
+                    })
             })
     }
 
@@ -321,6 +353,8 @@ impl Reactor {
             && self.main_window_tracker.native_focus_at(window, intent.space)
         {
             FocusMode::AlreadyFocused
+        } else if intent.in_place && !intent.force_raise {
+            FocusMode::NativeInPlace
         } else if intent.native_first && !intent.force_raise {
             FocusMode::NativeFirst
         } else {

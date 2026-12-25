@@ -2321,7 +2321,11 @@ impl State {
             }
             // Select AXMain before make-key so activation doesn't restore another
             // window on a different display.
-            if let Err(error) = window.elem.set_bool_attribute("AXMain", true) {
+            // Once the app is active, this also orders the window front.
+            let in_place = matches!(mode, FocusMode::NativeInPlace)
+                && self.main_window == Some(wid)
+                && server.is_some_and(|server| window_server::leads_inactive_app(self.pid, server));
+            if !in_place && let Err(error) = window.elem.set_bool_attribute("AXMain", true) {
                 debug!(?wid, ?error, "Failed to select AX main window");
             }
             if !authority.is_current() {
@@ -2339,7 +2343,7 @@ impl State {
             if !authority.is_current() {
                 return Ok(FocusExecution::Cancelled);
             }
-            if made_key && matches!(mode, FocusMode::NativeFirst) {
+            if made_key && matches!(mode, FocusMode::NativeFirst | FocusMode::NativeInPlace) {
                 // Activation can already bring the destination to the front.
                 // The reactor will request an AX raise if verification disagrees.
                 return Ok(FocusExecution::NativeOnly);

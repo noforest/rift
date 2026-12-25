@@ -5212,6 +5212,16 @@ impl Reactor {
             crate::sys::window_server::space_window_list_for_connection(&[space_id], 0, false)
         };
         let candidate_u32 = candidate_wsid.as_u32();
+        // Focus verification would raise the candidate if a sibling were above it.
+        let mut above = order.iter().take_while(|&&id| id != candidate_u32);
+        if self.hover_keeps_floats_above(wid, space)
+            && above.all(|&id| {
+                let above = self.windows.tracked_window_id(WindowServerId::new(id));
+                above.is_none_or(|above| above.pid != wid.pid)
+            })
+        {
+            return true;
+        }
         let mut candidate_levels = None;
 
         for above_u32 in order {

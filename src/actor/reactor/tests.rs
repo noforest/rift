@@ -7257,6 +7257,63 @@ fn mouse_raise_queries_order_only_when_it_could_cover_a_floating_window() {
     assert_eq!(window_server::window_order_query_count(), before);
 }
 
+/// Two side-by-side tiles of app 1, then hover one of them with a focused floating window
+/// of app 2 inside the first. `order` is front to back.
+fn hover_tile_with_float(
+    tile: u32,
+    first_tile_overhang: f64,
+    order: &[WindowId],
+) -> Option<focus::FocusMode> {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+    let info = make_window_info(screen, Some(WindowServerId::new(20001)), "Float", None);
+    apps.make_app_and_settle(&mut reactor, 2, vec![info]);
+    let (first, float) = (WindowId::new(1, 1), WindowId::new(2, 1));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, float));
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+    apps.simulate_until_quiet(&mut reactor);
+    let first = &mut reactor.windows.window_mut(first).unwrap().frame_monotonic;
+    let mut inside = *first;
+    first.size.width += first_tile_overhang;
+    inside.size.width /= 2.;
+    reactor.windows.window_mut(float).unwrap().frame_monotonic = inside;
+    reactor.handle_event(Event::ApplicationGloballyActivated(float.pid));
+    reactor.handle_event(Event::WindowServerFocusChanged(float, space, None));
+    apps.requests();
+    reactor.config.settings.focus_follows_mouse = true;
+    let (verify_tx, _verify_rx) = actor::channel();
+    reactor.window_notify_tx = Some(verify_tx);
+
+    let order = order.iter().map(|&wid| reactor.test_window_server_id(wid).as_u32()).collect();
+    window_server::set_space_window_list_for_connection_override(Some(order));
+    let wsid = reactor.test_window_server_id(WindowId::new(1, tile));
+    window_server::set_window_spaces_override(wsid, Some(vec![1]));
+    reactor.handle_event(Event::MouseMoved(wsid));
+    window_server::set_window_spaces_override(wsid, None);
+    window_server::set_space_window_list_for_connection_override(None);
+    apps.requests().into_iter().find_map(|request| match request {
+        Request::Focus(target, _, mode) if target == WindowId::new(1, tile) => Some(mode),
+        _ => None,
+    })
+}
+
+#[test]
+fn hovering_a_tile_keeps_floating_windows_above_it() {
+    let (first, second, float) = (WindowId::new(1, 1), WindowId::new(1, 2), WindowId::new(2, 1));
+    for (tile, order) in [(1, [float, first]), (2, [float, second])] {
+        // One point over the next tile, as a column scrolled off the screen.
+        let mode = hover_tile_with_float(tile, 1., &order);
+        assert!(matches!(mode, Some(focus::FocusMode::NativeInPlace)));
+    }
+    let overlapping = hover_tile_with_float(2, 10., &[]);
+    assert!(matches!(overlapping, Some(focus::FocusMode::Raise)));
+    // Verification would raise it over the float.
+    let below_a_sibling = hover_tile_with_float(1, 0., &[float, second, first]);
+    assert!(below_a_sibling.is_none());
+}
+
 #[test]
 fn focus_follows_mouse_raise_is_quiet_so_stale_main_window_cannot_switch_workspace() {
     let (mut apps, mut reactor) = test_context();

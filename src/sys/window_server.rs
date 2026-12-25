@@ -1055,9 +1055,23 @@ pub fn key_focused_window(space: SpaceId) -> Option<WindowId> {
     if cg_ok(unsafe { SLPSGetKeyFocusProcess(&mut psn, &mut fallback) }).is_err() {
         return None;
     }
+    front_window(&psn, space)
+}
 
+/// Whether `pid` is in the background with `wsid` as its front window.
+pub(crate) fn leads_inactive_app(pid: pid_t, wsid: WindowServerId) -> bool {
+    let mut front = ProcessSerialNumber::default();
+    let Ok(psn) = ProcessSerialNumber::for_pid(pid) else { return false };
+    cg_ok(unsafe { _SLPSGetFrontProcess(&mut front) }).is_ok()
+        && psn != front
+        && window_space(wsid)
+            .and_then(|space| front_window(&psn, space))
+            .is_some_and(|window| window.idx.get() == wsid.as_u32())
+}
+
+fn front_window(psn: &ProcessSerialNumber, space: SpaceId) -> Option<WindowId> {
     let mut owner = 0;
-    if unsafe { SLSGetConnectionIDForPSN(*G_CONNECTION, &psn, &mut owner) } != 0 || owner == 0 {
+    if unsafe { SLSGetConnectionIDForPSN(*G_CONNECTION, psn, &mut owner) } != 0 || owner == 0 {
         return None;
     }
 
