@@ -323,6 +323,12 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
         |s| &s.settings.ui.menu_bar,
         |s| &mut s.settings.ui.menu_bar,
     );
+    let layout_symbol = f.field(
+        "show_layout_symbol",
+        |s| &s.settings.ui.menu_bar,
+        |s| &mut s.settings.ui.menu_bar,
+    );
+    f.enabled(&layout_symbol, workspace_filters_enabled);
     let text_indicator_style = f.field(
         "text_indicator_style",
         |s| &s.settings.ui.menu_bar,
@@ -335,6 +341,7 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
     let appearance = Section::new(&ui, "Appearance")
         .row(style)
         .row(fullscreen)
+        .row(layout_symbol)
         .row(text_indicator_style);
     let message = Rc::new(ValidationMessage::new(&ui));
     let error = Rc::downgrade(&message);

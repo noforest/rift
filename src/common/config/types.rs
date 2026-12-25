@@ -1103,6 +1103,10 @@ pub struct MenuBarSettings {
     #[setting(label = "Show binding mode", enabled_by = "enabled")]
     pub show_binding_mode: bool,
     #[serde(default)]
+    /// Show the active workspace's layout as an icon beside the workspaces, with the window count in a stack layout.
+    #[setting(label = "Show layout symbol")]
+    pub show_layout_symbol: bool,
+    #[serde(default)]
     /// Only show workspaces from the display currently hosting the active menu bar.
     #[setting(label = "Only show current display")]
     pub current_display_only: bool,
@@ -1154,6 +1158,7 @@ impl Default for MenuBarSettings {
             enabled: false,
             show_empty: false,
             show_binding_mode: true,
+            show_layout_symbol: false,
             current_display_only: false,
             mode: MenuBarDisplayMode::default(),
             active_label: ActiveWorkspaceLabel::default(),

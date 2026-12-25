@@ -112,6 +112,7 @@ pub struct MenuIcon {
     mtm: MainThreadMarker,
     prev_width: f64,
     render_key: Option<MenuIconRenderKey>,
+    rendered_layout_symbol: Option<LayoutSymbol>,
     rendered_binding_mode: String,
     text_indicator: Option<TextIndicator>,
 }
@@ -189,6 +190,7 @@ impl MenuIcon {
             mtm,
             prev_width: 0.0,
             render_key: None,
+            rendered_layout_symbol: None,
             rendered_binding_mode: String::new(),
             text_indicator: None,
         };
@@ -334,6 +336,7 @@ impl MenuIcon {
             }
             self.view.setHidden(false);
         }
+        let layout_symbol = layout_symbol(displays, settings);
         let render_inputs = render_inputs(displays, settings);
         let render_changed =
             self.render_key.as_ref().is_none_or(|key| !key.matches_inputs(&render_inputs));
@@ -349,8 +352,13 @@ impl MenuIcon {
             return;
         }
 
-        if render_changed || self.rendered_binding_mode != binding_mode {
+        if render_changed
+            || self.rendered_layout_symbol != layout_symbol
+            || self.rendered_binding_mode != binding_mode
+        {
             let mut layout = build_layout(&render_inputs, self.view.text_attrs.as_ref());
+            add_layout_symbol(&mut layout, layout_symbol);
+            self.rendered_layout_symbol = layout_symbol;
             if let Some(line) = build_cached_text_line(binding_mode, self.view.text_attrs.as_ref())
             {
                 let x = layout.size.width + SEPARATOR_SPACING;
@@ -677,6 +685,25 @@ fn active_status_workspace(displays: &[DisplayWorkspaces]) -> Option<&Workspace>
         .find(|display| display.is_active_context)
         .or_else(|| displays.first())
         .and_then(|display| display.workspaces.iter().find(|workspace| workspace.is_active))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LayoutSymbol {
+    Tiled,
+    Floating,
+    Stack(usize),
+}
+
+fn layout_symbol(
+    displays: &[DisplayWorkspaces],
+    settings: &MenuBarSettings,
+) -> Option<LayoutSymbol> {
+    let workspace = active_status_workspace(displays).filter(|_| settings.show_layout_symbol)?;
+    Some(match workspace.layout_mode.as_str() {
+        "stack" => LayoutSymbol::Stack(workspace.window_count),
+        "floating" => LayoutSymbol::Floating,
+        _ => LayoutSymbol::Tiled,
+    })
 }
 
 fn status_title<'a>(
@@ -1720,6 +1747,31 @@ mod layout_library_tests {
     }
 
     #[test]
+    fn layout_symbol_follows_the_active_layout_in_its_own_cell() {
+        use crate::sys::geometry::CGRectExt;
+
+        let mut settings = MenuBarSettings::default();
+        let mut displays = displays();
+        displays[0].workspaces[0].window_count = 12;
+        assert!(layout_symbol(&displays, &settings).is_none());
+        settings.show_layout_symbol = true;
+        for (mode, windows) in [("master_stack", 3), ("floating", 2), ("stack", 1)] {
+            displays[0].workspaces[0].layout_mode = mode.into();
+            let attrs = build_text_attrs(&NSFont::systemFontOfSize(FONT_SIZE));
+            let mut layout = build_layout(&render_inputs(&displays, &settings), &attrs);
+            let labels = layout.size.width;
+            add_layout_symbol(&mut layout, layout_symbol(&displays, &settings));
+            let cell = layout.workspaces.last().unwrap();
+            assert_eq!(cell.windows.len(), windows);
+            assert!(cell.windows.iter().all(|window| cell.bg_rect.contains_rect(*window)));
+            assert!(cell.bg_rect.origin.x > labels);
+            assert_eq!(cell.bg_rect.max().x, layout.size.width);
+            // Two digits widen the cell.
+            assert_eq!(cell.bg_rect.size.width > 20.0, mode == "stack");
+        }
+    }
+
+    #[test]
     #[ignore = "requires native AppKit images"]
     fn text_indicator_badges_labels_and_symbols() {
         use objc2_app_kit::NSBitmapImageRep;
@@ -2174,6 +2226,7 @@ impl MenuBarPreview {
             return title_layout(&title);
         }
         let mut layout = build_layout(&render_inputs(displays, settings), &self.view.text_attrs);
+        add_layout_symbol(&mut layout, layout_symbol(displays, settings));
         if let Some(line) = build_cached_text_line(binding_mode, &self.view.text_attrs) {
             let x = layout.size.width + SEPARATOR_SPACING;
             layout.size.width = x + line.width;
@@ -2355,6 +2408,52 @@ fn build_layout(
     }
 }
 
+/// Append a cell picturing the active layout, drawn like an inactive label.
+fn add_layout_symbol(layout: &mut MenuIconLayout, symbol: Option<LayoutSymbol>) {
+    let Some(symbol) = symbol else { return };
+    let count = match symbol {
+        LayoutSymbol::Stack(count) if count > 0 => count.to_string(),
+        // Only cells with a label line are drawn as labels.
+        _ => " ".into(),
+    };
+    let font = NSFont::systemFontOfSize_weight(9.5, unsafe { NSFontWeightBold });
+    let Some(mut line) = build_cached_text_line(&count, &build_text_attrs(&font)) else {
+        return;
+    };
+    // Digits have no descender: center them on their own height.
+    (line.ascent, line.descent) = (font.capHeight(), 0.0);
+    let x = layout.size.width + 7.0;
+    let size = CGSize::new(label_cell_width(line.width + 6.0).max(20.0), layout.size.height);
+    layout.size.width = x + size.width;
+    let (w, h) = (size.width - 4.5, size.height - 4.5);
+    let window = |dx: f64, dy: f64, w: f64, h: f64| {
+        CGRect::new(CGPoint::new(x + 2.25 + dx, 2.25 + dy), CGSize::new(w, h))
+    };
+    let windows = match symbol {
+        LayoutSymbol::Tiled => {
+            // Uneven halves keep the edges on Retina pixels.
+            let (x, y) = (w.ceil() / 2.0, h.floor() / 2.0);
+            vec![
+                window(0.0, 0.0, x, h),
+                window(x, 0.0, w - x, y),
+                window(x, y, w - x, h - y),
+            ]
+        }
+        LayoutSymbol::Floating => vec![
+            window(0.0, 3.5, w - 5.0, h - 3.5),
+            window(5.0, 0.0, w - 5.0, h - 3.5),
+        ],
+        LayoutSymbol::Stack(_) => vec![window(0.0, 0.0, w, h)],
+    };
+    layout.workspaces.push(WorkspaceRenderData {
+        bg_rect: CGRect::new(CGPoint::new(x, 0.0), size),
+        fill_alpha: 0.0,
+        windows,
+        label_line: Some(line),
+        fullscreen_brackets: false,
+    });
+}
+
 fn add_rounded_rect(ctx: &CGContext, x: f64, y: f64, w: f64, h: f64, r: f64) {
     let ctx = Some(ctx);
     let r = r.min(w / 2.0).min(h / 2.0);
@@ -2459,6 +2558,10 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
         }
 
         for window in &workspace.windows {
+            if is_label {
+                // The label color is translucent: an overlapped window would show through.
+                CGContext::set_blend_mode(Some(cg), CGBlendMode::Copy);
+            }
             add_rounded_rect(
                 cg,
                 window.origin.x,
@@ -2511,7 +2614,7 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
                     + label_line.descent;
 
             CGContext::save_g_state(Some(cg));
-            if workspace.fill_alpha > 0.0 {
+            if workspace.fill_alpha > 0.0 || !workspace.windows.is_empty() {
                 CGContext::set_blend_mode(Some(cg), CGBlendMode::DestinationOut);
                 CGContext::set_rgb_fill_color(Some(cg), 1.0, 1.0, 1.0, 1.0);
             } else {

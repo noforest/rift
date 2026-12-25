@@ -241,6 +241,9 @@ enabled = false
 show_empty = false
 # show the binding mode name beside workspaces when a non-default mode is active
 show_binding_mode = true
+# show an icon of the active workspace's layout to the right of the workspaces, with the number of
+# windows in a stack. ignored by display_style = "text"
+show_layout_symbol = false
 # choose between drawing every workspace or only the active workspace on each display
 mode = "all"
 # when showing workspaces as labels ("index" or "name"), choose which label to render
