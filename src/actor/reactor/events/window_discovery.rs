@@ -107,6 +107,7 @@ impl Reactor {
                 if pointer_candidate == Some(wid) && !resumed.contains(&wid) {
                     self.place_new_window_on_pointer_display(changes, wid, effects, true);
                 }
+                self.resolve_late_window_focus(changes, wid, effects);
             }
         }
 

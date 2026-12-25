@@ -1645,18 +1645,7 @@ impl Reactor {
                     self.clear_menu_state_for_non_owner(pid);
                 }
                 if quiet == Quiet::No && globally_frontmost {
-                    // Prefer the app thread's resolved main window; pending
-                    // AX admission can leave the previous main window cached.
-                    // AXMainWindow can be missing or point to an unmanaged overlay.
-                    // Only fall back when there is a single admitted window.
-                    let activation_window = if self.windows.has_pending_window_for_pid(pid) {
-                        None
-                    } else {
-                        self.main_window_tracker
-                            .app_main_window(pid)
-                            .filter(|wid| self.windows.is_admitted(*wid))
-                            .or_else(|| self.sole_admitted_window(pid))
-                    };
+                    let activation_window = self.activation_window(pid);
                     if self.accept_resolved_activation(
                         pid,
                         self.main_window_tracker.app_main_window(pid),
@@ -5309,6 +5298,20 @@ impl Reactor {
                 self.project_observed_window(changes, space, wid, effects);
             }
         }
+    }
+
+    /// Prefer the app thread's resolved main window; pending
+    /// AX admission can leave the previous main window cached.
+    /// AXMainWindow can be missing or point to an unmanaged overlay.
+    /// Only fall back when there is a single admitted window.
+    fn activation_window(&self, pid: pid_t) -> Option<WindowId> {
+        if self.windows.has_pending_window_for_pid(pid) {
+            return None;
+        }
+        self.main_window_tracker
+            .app_main_window(pid)
+            .filter(|wid| self.windows.is_admitted(*wid))
+            .or_else(|| self.sole_admitted_window(pid))
     }
 
     fn sole_admitted_window(&self, pid: pid_t) -> Option<WindowId> {

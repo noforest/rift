@@ -413,6 +413,28 @@ impl Reactor {
         if pointer_placement {
             self.place_new_window_on_pointer_display(changes, window, effects, false);
         }
+        self.resolve_late_window_focus(changes, window, effects);
+    }
+
+    /// An app can be active before its window is adopted on a hidden workspace: follow the
+    /// window as a later activation would, or give the keyboard back.
+    pub(super) fn resolve_late_window_focus(
+        &mut self,
+        changes: &mut Changes,
+        window: WindowId,
+        effects: AppRuleEffects,
+    ) {
+        if let Some(space) = self.assigned_space_for_window_id(window)
+            && effects.source_workspace.is_none()
+            && !effects.names_workspace
+            && self.window_in_non_active_workspace(space, window)
+            && self.focus.pending().is_none()
+            && self.main_window_tracker.is_globally_frontmost(window.pid)
+            && self.activation_window(window.pid) == Some(window)
+            && !self.auto_switch_to_window_workspace(changes, Some(window))
+        {
+            self.refocus_state = RefocusState::Pending(space);
+        }
     }
 
     pub(super) fn project_observed_window(

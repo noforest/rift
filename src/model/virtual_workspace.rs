@@ -1719,11 +1719,16 @@ impl WorkspaceStore {
                 "App rule workspace was not found; preserving assignment"
             );
         }
+        // A slow app can be adopted after the user has switched away from its window.
+        let appeared_on = window_store
+            .take_appeared_on(window_id)
+            .filter(|id| self.workspaces.get(*id).is_some_and(|w| w.space == space));
         let workspace_id = if preserve_existing {
             existing_assignment.or(selected)
         } else {
             selected.or(existing_assignment)
         }
+        .or(appeared_on)
         .map(Ok)
         .unwrap_or_else(|| self.get_default_workspace(context))?;
         let prior_assignment = window_store.workspace_for_window(window_id);

@@ -6884,6 +6884,74 @@ fn tiny_window_discovery_respects_native_eligibility_and_size_rules() {
 }
 
 #[test]
+fn late_window_stays_on_the_workspace_where_it_appeared_unless_a_rule_names_one() {
+    use crate::common::config::{AppWorkspaceRule, VirtualWorkspaceSettings};
+    let rule = AppWorkspaceRule {
+        app_id: Some("com.testapp2".into()),
+        workspace: Some(WorkspaceSelector::Index(1)),
+        ..Default::default()
+    };
+    for (app_rules, expected) in [(vec![], 2), (vec![rule], 1)] {
+        let settings = VirtualWorkspaceSettings {
+            app_rules,
+            ..Default::default()
+        };
+        let mut apps = Apps::new();
+        let mut reactor = test_reactor_with_workspace_settings(&settings);
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(2));
+        let wsid = WindowServerId::new(20_001);
+        window_server_appeared(&mut reactor, wsid, space, SpaceEventKind::User);
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+        apps.make_app_and_settle(&mut reactor, 2, make_windows(1));
+
+        let expected = reactor.test_workspace(space, expected);
+        let opened = WindowId::new(2, 1);
+        assert_eq!(reactor.test_workspace_for_window(space, opened), Some(expected));
+        assert_eq!(reactor.test_active_workspace_windows(space), [
+            WindowId::new(1, 1)
+        ]);
+    }
+}
+
+#[test]
+fn late_window_of_an_active_app_never_keeps_the_keyboard_while_hidden() {
+    for auto_switch in [true, false] {
+        let (mut apps, mut reactor) = test_context();
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+        reactor.config.settings.auto_switch_workspace_on_activation = auto_switch;
+        reactor.handle_events(apps.make_app(2, vec![]));
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(2));
+        let mut info = make_window(1);
+        let wsid = WindowServerId::new(20_001);
+        info.sys_id = Some(wsid);
+        window_server_appeared(&mut reactor, wsid, space, SpaceEventKind::User);
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+        apps.simulate_until_quiet(&mut reactor);
+        reactor.handle_event(Event::ApplicationGloballyActivated(2));
+        reactor.handle_event(Event::ApplicationActivated(2, Quiet::No));
+        let opened = WindowId::new(2, 1);
+        reactor.handle_event(Event::WindowCreated(opened, info, None, None));
+
+        let (workspace, focused) = if auto_switch {
+            (2, opened)
+        } else {
+            (0, WindowId::new(1, 1))
+        };
+        let workspaces = reactor.layout_manager.layout_engine.workspaces();
+        assert_eq!(workspaces.active_workspace_idx(space), Some(workspace));
+        assert_eq!(
+            reactor.focus.pending().map(|intent| intent.window),
+            Some(focused)
+        );
+    }
+}
+
+#[test]
 fn wake_restored_activation_does_not_switch_workspace_before_user_input() {
     for woke in [true, false] {
         for input in [

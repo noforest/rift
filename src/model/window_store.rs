@@ -146,6 +146,8 @@ struct WindowServerRecord {
     visible: bool,
     observed: bool,
     space: Option<SpaceId>,
+    /// Workspace active when the window last appeared, until its first assignment.
+    appeared_on: Option<VirtualWorkspaceId>,
     info: Option<WindowServerInfo>,
     pending_native_fullscreen: Option<PendingNativeFullscreenState>,
 }
@@ -156,6 +158,7 @@ impl WindowServerRecord {
             && !self.visible
             && !self.observed
             && self.space.is_none()
+            && self.appeared_on.is_none()
             && self.info.is_none()
             && self.pending_native_fullscreen.is_none()
     }
@@ -1100,6 +1103,22 @@ impl WindowStore {
         self.prune_window_server_record(wsid);
     }
 
+    pub(crate) fn note_window_appeared_on(
+        &mut self,
+        wsid: WindowServerId,
+        workspace: Option<VirtualWorkspaceId>,
+    ) {
+        let window = self.tracked_window_id(wsid);
+        if window.and_then(|wid| self.workspace_for_window(wid)).is_none() {
+            self.server_record_mut(wsid).appeared_on = workspace;
+        }
+    }
+
+    pub(crate) fn take_appeared_on(&mut self, window: WindowId) -> Option<VirtualWorkspaceId> {
+        let wsid = self.record(window)?.window_server_id?;
+        self.window_servers.get_mut(&wsid)?.appeared_on.take()
+    }
+
     pub fn window_server_space(&self, wsid: WindowServerId) -> Option<SpaceId> {
         self.window_servers.get(&wsid).and_then(|record| record.space)
     }
@@ -1111,6 +1130,7 @@ impl WindowStore {
             record.visible = false;
             record.observed = false;
             record.space = None;
+            record.appeared_on = None;
             record.info = None;
             record.pending_native_fullscreen = None;
         }

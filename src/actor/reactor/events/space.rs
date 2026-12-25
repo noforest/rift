@@ -172,6 +172,9 @@ impl Reactor {
 
             self.windows.observe_native_space(wsid, resolved_space, true);
             self.windows.note_window_server_fullscreen_exit(wsid, resolved_space);
+            let workspaces = self.layout_manager.layout_engine.workspaces();
+            let active = workspaces.active_workspace(resolved_space);
+            self.windows.note_window_appeared_on(wsid, active);
         }
 
         let tracked = self.windows.tracked_window_id(wsid);
