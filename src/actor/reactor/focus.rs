@@ -7,15 +7,17 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{CGPoint, CGRect};
-use tracing::trace;
+use tracing::{info, trace};
 
 use super::{Event, MenuState, Reactor};
 use crate::actor::app::{Quiet, Request, WindowId};
 use crate::actor::window_notify;
 use crate::actor::wm_controller::WmEvent;
+use crate::common::collections::HashSet;
 use crate::sys::app::pid_t;
 use crate::sys::geometry::CGRectExt;
 use crate::sys::screen::SpaceId;
+use crate::sys::window_server::{self, WindowServerId};
 
 const QUEUED: u8 = 0;
 const ISSUED: u8 = 1;
@@ -23,6 +25,9 @@ const REVOKED: u8 = 2;
 const FINISHED: u8 = 3;
 const FOCUS_LIFETIME: Duration = Duration::from_secs(1);
 const STACK_BUDGET: Duration = Duration::from_millis(250);
+const SELF_RAISE_WINDOW: Duration = Duration::from_millis(300);
+/// How long a click or an app switch can still raise a window.
+const INPUT_RAISE_HOLD: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug)]
 pub struct FocusAuthority {
@@ -124,6 +129,15 @@ struct Stacking {
     current: Vec<WindowId>,
 }
 
+/// A window the pointer focused in place, and the windows of other apps that covered it.
+pub(super) struct SelfRaiseWatch {
+    window: WindowServerId,
+    space: SpaceId,
+    covers: Vec<WindowServerId>,
+    bundle_id: String,
+    pub(super) deadline: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct FocusState {
     latest: Option<FocusIntent>,
@@ -135,6 +149,11 @@ pub(super) struct FocusState {
     superseded: VecDeque<(WindowId, Instant)>,
     /// The floats, bottom to top, as they will be once the latest explicit focus lands.
     pub(super) restack: Vec<WindowId>,
+    pub(super) self_raise_watch: Option<SelfRaiseWatch>,
+    pub(super) input_at: Option<Instant>,
+    /// Apps that order their window front once it is key, which macOS cannot prevent.
+    /// By bundle id, to survive a relaunch.
+    self_raisers: HashSet<String>,
 }
 
 impl FocusState {
@@ -224,6 +243,8 @@ impl Reactor {
         let now = Instant::now();
         if plan.pointer {
             plan.raise_windows.clear();
+        } else {
+            self.focus.self_raise_watch = None;
         }
         if let Some((window, warp)) = plan.focus_window {
             // A window focused in place has focus but may be covered.
@@ -243,6 +264,11 @@ impl Reactor {
                 }
             }
             let space = overview.map(|(space, _)| space).or_else(|| self.focus_space(window));
+            if plan.pointer
+                && let Some(space) = space
+            {
+                self.watch_self_raise(window, space, now);
+            }
             // The focused window must end above any other windows being raised.
             let mut in_place = plan.pointer
                 || plan.in_place
@@ -296,6 +322,80 @@ impl Reactor {
             self.advance_stacking(generation, false);
         } else {
             self.dispatch_focus();
+        }
+    }
+
+    /// The windows of other apps over part of `window`. Asks macOS for them, as Rift may not
+    /// know a window that just opened.
+    fn covers(&self, window: WindowId, space: SpaceId) -> Vec<WindowServerId> {
+        let Some(target) = self.windows.window(window) else { return Vec::new() };
+        let mut above = window_server::space_window_list_for_connection(&[space.get()], 0, false);
+        let index =
+            above.iter().position(|&id| Some(WindowServerId::new(id)) == target.info.sys_id);
+        above.truncate(index.unwrap_or(0));
+        let above: Vec<_> = above.into_iter().map(WindowServerId::new).collect();
+        window_server::get_windows(&above)
+            .into_iter()
+            .filter(|info| {
+                let known = self.windows.tracked_window_id(info.id);
+                let known = known.and_then(|wid| Some((wid.pid, self.windows.window(wid)?)));
+                let (pid, frame) =
+                    known.map_or((info.pid, info.frame), |(pid, w)| (pid, w.frame_monotonic));
+                info.layer == 0
+                    && !info.attributes.ignores_events()
+                    && pid != window.pid
+                    && pid != std::process::id() as pid_t
+                    && overlaps(&frame, &target.frame_monotonic)
+            })
+            .map(|info| info.id)
+            .collect()
+    }
+
+    /// Whether focusing `window` in place would let its app put it above the windows covering it.
+    pub(super) fn would_raise_itself(&self, window: WindowId, space: SpaceId) -> bool {
+        let bundle_id = self.apps.get(&window.pid).and_then(|app| app.info.bundle_id.as_ref());
+        bundle_id.is_some_and(|id| self.focus.self_raisers.contains(id))
+            && !self.covers(window, space).is_empty()
+    }
+
+    fn watch_self_raise(&mut self, window: WindowId, space: SpaceId, now: Instant) {
+        if self.focus.input_at.is_none_or(|at| now >= at + INPUT_RAISE_HOLD)
+            && let Some(app) = self.apps.get(&window.pid)
+            && let Some(bundle_id) = app.info.bundle_id.clone()
+            && !self.focus.self_raisers.contains(&bundle_id)
+            && let Some(id) = self.windows.window(window).and_then(|state| state.info.sys_id)
+        {
+            let covers = self.covers(window, space);
+            // The app hovered before can still raise its window: keep its watch.
+            if !covers.is_empty() {
+                self.focus.self_raise_watch = Some(SelfRaiseWatch {
+                    window: id,
+                    space,
+                    covers,
+                    bundle_id,
+                    deadline: now + SELF_RAISE_WINDOW,
+                });
+            }
+        }
+    }
+
+    pub(super) fn learn_self_raise(&mut self, window: WindowServerId) {
+        let raised = |watch: &mut SelfRaiseWatch| {
+            // Not above a cover yet: the order can lag the event, so the watch stays.
+            watch.window == window
+                && Instant::now() < watch.deadline
+                && window_server::space_window_list_for_connection(&[watch.space.get()], 0, false)
+                    .into_iter()
+                    .map(WindowServerId::new)
+                    .skip_while(|&id| id != window)
+                    .any(|id| watch.covers.contains(&id))
+        };
+        if let Some(watch) = self.focus.self_raise_watch.take_if(raised) {
+            info!(
+                bundle_id = %watch.bundle_id,
+                "App raises its window on hover: not focusing it while covered"
+            );
+            self.focus.self_raisers.insert(watch.bundle_id);
         }
     }
 
@@ -403,6 +503,7 @@ impl Reactor {
         {
             return;
         }
+        self.focus.self_raise_watch = None;
         self.focus.generation += 1;
         let generation = self.focus.generation;
         self.focus.stacking = Some(Stacking {
@@ -498,6 +599,8 @@ impl Reactor {
         self.cancel_focus();
         self.focus.superseded.clear();
         self.focus.restack.clear();
+        self.focus.self_raise_watch = None;
+        self.focus.input_at = Some(Instant::now());
     }
 
     pub(super) fn expire_focus(&mut self, now: Instant) {

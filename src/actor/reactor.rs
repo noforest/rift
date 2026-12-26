@@ -1914,6 +1914,9 @@ impl Reactor {
             }
             Event::WindowServerHidden(wsid) | Event::WindowServerUnhidden(wsid) => {
                 let visible = matches!(event, Event::WindowServerUnhidden(_));
+                if visible {
+                    self.learn_self_raise(wsid);
+                }
                 // WindowServer hidden/unhidden means ordered out/in, not AX
                 // minimization or application hiding. Keep lifecycle suspension
                 // independent of this native visibility evidence.
@@ -2493,6 +2496,9 @@ impl Reactor {
                     return Ok(());
                 }
                 if let Some(space) = active_space {
+                    if !is_main && self.would_raise_itself(window, space) {
+                        return Ok(());
+                    }
                     self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, window));
                 }
                 if !is_main {
