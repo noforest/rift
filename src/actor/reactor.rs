@@ -6206,13 +6206,17 @@ impl Reactor {
 
     /// The floating windows of the active workspace, front to back.
     fn floats(&self, space: SpaceId) -> impl Iterator<Item = WindowId> {
+        let engine = &self.layout_manager.layout_engine;
+        self.stacked_windows(space).filter(|&wid| engine.is_window_floating(wid))
+    }
+
+    /// The windows of the active workspace, front to back.
+    fn stacked_windows(&self, space: SpaceId) -> impl Iterator<Item = WindowId> {
         window_server::space_window_list_for_connection(&[space.get()], 0, false)
             .into_iter()
             .filter_map(|id| self.windows.tracked_window_id(WindowServerId::new(id)))
             .filter(move |&wid| {
-                self.layout_manager.layout_engine.is_window_floating(wid)
-                    && self.windows.can_place_window(wid)
-                    && self.is_workspace_focus_candidate(space, wid)
+                self.windows.can_place_window(wid) && self.is_workspace_focus_candidate(space, wid)
             })
     }
 

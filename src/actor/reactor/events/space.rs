@@ -242,6 +242,7 @@ impl Reactor {
             self.update_partial_window_server_info(changes, [window_server_info]);
             let pid = window_server_info.pid;
             if self.apps.contains_key(&pid) {
+                self.cover_new_window(pid, sid);
                 changes.inventory(pid);
             } else if let Some(wm) = &self.channels.wm_sender
                 && let Some(app) =

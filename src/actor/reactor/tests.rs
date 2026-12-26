@@ -6464,6 +6464,111 @@ fn app_bound_for_a_hidden_workspace_loses_the_keyboard_before_its_window_exists(
 }
 
 #[test]
+fn focused_window_stays_above_a_new_one_bound_for_a_hidden_workspace() {
+    use crate::common::config::{AppWorkspaceRule, VirtualWorkspaceSettings};
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let (float, tile, other) = (WindowId::new(1, 1), WindowId::new(1, 2), WindowId::new(2, 1));
+    let columns = |x, width| CGRect::new(CGPoint::new(x, 0.), CGSize::new(width, 1000.));
+    // The pid WindowServer reports for every window in tests.
+    let newcomer = 1234;
+    // (rule's workspace, focused window, what else is going on, raised)
+    for (workspace, focused, state, raised) in [
+        (Some(1), float, "", true),
+        (None, float, "", false),
+        (Some(0), float, "", false),
+        (Some(1), tile, "", false),
+        (Some(1), float, "hovered", true),
+        (Some(1), float, "hovered behind a sibling", false),
+        (Some(1), tile, "hovered behind another app", false),
+        (Some(1), tile, "hovered beside another app", true),
+        // Growing later, the tile would cover the float.
+        (Some(1), tile, "beside a float", false),
+        (Some(1), float, "active", false),
+        (Some(1), float, "popover", false),
+        (Some(1), float, "menu", false),
+        (Some(1), float, "mission control", false),
+    ] {
+        let case = format!("{workspace:?}, {focused:?}, {state}");
+        let mut apps = Apps::new();
+        let mut reactor = test_reactor_with_workspace_settings(&VirtualWorkspaceSettings {
+            app_rules: workspace
+                .map(|workspace| AppWorkspaceRule {
+                    app_id: Some("com.testapp1234".into()),
+                    workspace: Some(WorkspaceSelector::Index(workspace)),
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        });
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+        reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, float));
+        reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+        reactor.handle_events(apps.make_app(other.pid, make_windows(1)));
+        reactor.handle_events(apps.make_app(newcomer, vec![]));
+        apps.simulate_until_quiet(&mut reactor);
+        let front = if state == "hovered behind a sibling" { tile } else { focused };
+        let (tile_frame, float_x, order) = match state {
+            "hovered behind a sibling" => (columns(0., 600.), 100., vec![tile, float, other]),
+            "hovered behind another app" => (columns(0., 640.), 100., vec![other, tile]),
+            "hovered beside another app" => (columns(0., 600.), 100., vec![other, tile]),
+            "beside a float" => (columns(0., 600.), 700., vec![float, tile, other]),
+            _ => (columns(0., 600.), 100., vec![float, tile, other]),
+        };
+        let float_frame = CGRect::new(CGPoint::new(float_x, 100.), CGSize::new(50., 50.));
+        for (window, frame) in
+            [(float, float_frame), (tile, tile_frame), (other, columns(600., 400.))]
+        {
+            reactor.windows.window_mut(window).unwrap().frame_monotonic = frame;
+        }
+        set_window_order(&reactor, &order);
+        if state.starts_with("hovered") {
+            come_forward(&mut reactor, space, if focused == tile { float } else { tile });
+            reactor.handle_event(Event::FocusInput);
+            reactor.window_notify_tx = Some(actor::channel().0);
+            reactor.config.settings.focus_follows_mouse = true;
+            apps.requests();
+            hover(&mut reactor, focused);
+            let (_, generation, _) = focus_requests(&mut apps)[0];
+            let result = focus::FocusExecution::NativeOnly;
+            reactor.handle_event(Event::FocusExecuted(focused, generation, result));
+            let now = Instant::now();
+            reactor.handle_event(Event::FocusVerified(generation, space, Some(front), now));
+        } else {
+            come_forward(&mut reactor, space, focused);
+        }
+        assert_eq!(reactor.main_window(), Some(focused), "{case}");
+        match state {
+            "active" => reactor.handle_event(Event::ApplicationGloballyActivated(newcomer)),
+            "popover" => {
+                reactor.transient_focus.native(WindowServerId::new(29_999), newcomer, space, true)
+            }
+            "menu" => reactor.handle_event(Event::MenuOpened(1)),
+            "mission control" => reactor.mission_control_state = MissionControlState::Active,
+            _ => {}
+        }
+        reactor.handle_event(Event::FocusInput);
+        apps.requests();
+
+        let id = WindowServerId::new(30_001);
+        window_server_appeared(&mut reactor, id, space, SpaceEventKind::User);
+        let requests = apps.requests();
+        let stacked: Vec<_> = requests
+            .iter()
+            .filter_map(|request| match request {
+                Request::Stack(windows, _) => Some(windows.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stacked, if raised { vec![vec![focused]] } else { vec![] }, "{case}");
+        assert!(!requests.iter().any(|r| matches!(r, Request::Focus(..))), "{case}");
+        assert!(reactor.urgent_windows.is_empty(), "{case}");
+        window_server::set_space_window_list_for_connection_override(None);
+    }
+}
+
+#[test]
 fn refusing_an_app_bound_for_a_hidden_workspace_does_not_lock_it_out() {
     use crate::common::config::{AppWorkspaceRule, VirtualWorkspaceSettings};
     let space = SpaceId::new(1);

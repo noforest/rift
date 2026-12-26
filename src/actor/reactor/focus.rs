@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 use objc2_core_foundation::{CGPoint, CGRect};
 use tracing::trace;
 
-use super::{Event, Reactor};
+use super::{Event, MenuState, Reactor};
 use crate::actor::app::{Quiet, Request, WindowId};
 use crate::actor::window_notify;
 use crate::actor::wm_controller::WmEvent;
+use crate::sys::app::pid_t;
 use crate::sys::geometry::CGRectExt;
 use crate::sys::screen::SpaceId;
 
@@ -380,6 +381,46 @@ impl Reactor {
                     space,
                     window,
                 )
+        })
+    }
+
+    /// Cover a new window of the background app `pid` that a rule sends to a hidden workspace.
+    /// Its app is too busy opening it to move it at once, so raise the focused window instead,
+    /// unless that would change the order of the other windows.
+    pub(super) fn cover_new_window(&mut self, pid: pid_t, space: SpaceId) {
+        let Some(window) = self.main_window().filter(|window| window.pid != pid) else {
+            return;
+        };
+        if self.focus.pending().is_some()
+            || self.focus.stacking.is_some()
+            || !matches!(self.menu_state, MenuState::Closed)
+            || self.is_mission_control_active()
+            || self.is_in_drag()
+            || self.transient_focus.windows.values().any(|t| t.visible && t.space == space)
+            || !self.is_workspace_focus_candidate(space, window)
+            || !self.apps.get(&pid).is_some_and(|app| self.is_bound_elsewhere(space, &app.info))
+            || self.is_behind_another(window, space)
+        {
+            return;
+        }
+        self.focus.generation += 1;
+        let generation = self.focus.generation;
+        self.focus.stacking = Some(Stacking {
+            authority: FocusAuthority::new(generation, Instant::now() + STACK_BUDGET),
+            batches: vec![vec![window]].into_iter(),
+            current: Vec::new(),
+        });
+        self.advance_stacking(generation, false);
+    }
+
+    /// Whether raising `window` would cover another window, or put a tile above a float.
+    fn is_behind_another(&self, window: WindowId, space: SpaceId) -> bool {
+        let engine = &self.layout_manager.layout_engine;
+        let frame = |wid| self.windows.window(wid).map(|state| state.frame_monotonic);
+        let Some(target) = frame(window) else { return true };
+        self.stacked_windows(space).take_while(|&wid| wid != window).any(|front| {
+            frame(front).is_some_and(|front| overlaps(&front, &target))
+                || engine.is_window_floating(front) && !engine.is_window_floating(window)
         })
     }
 
