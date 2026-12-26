@@ -3299,6 +3299,25 @@ impl LayoutEngine {
         self.workspaces[ws_id].layout_system.selected_window(layout)
     }
 
+    /// The tile selected once `window`, and any successor that is `gone` too, leaves the layout.
+    pub(crate) fn tile_replacing(
+        &self,
+        space: SpaceId,
+        mut window: WindowId,
+        gone: impl Fn(WindowId) -> bool,
+    ) -> Option<WindowId> {
+        let (workspace, layout) = self.workspaces.active_layout_for_space(space)?;
+        let mut system = self.workspaces[workspace].layout_system.preview_clone()?;
+        while system.contains_window(layout, window) {
+            system.update(WindowChange::Remove(window));
+            window = system.selected_window(layout)?;
+            if !gone(window) {
+                return Some(window);
+            }
+        }
+        None
+    }
+
     pub(crate) fn handle_virtual_workspace_command<'a>(
         &mut self,
         window_store: &mut WindowStore,

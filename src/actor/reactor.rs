@@ -5582,6 +5582,7 @@ impl Reactor {
                 .is_window_floating(gone)
                 .then(|| self.top_float(space, gone))
                 .flatten()
+                .or_else(|| engine.tile_replacing(space, gone, |wid| self.is_ordered_out(wid)))
                 .into_iter()
                 .chain(engine.workspaces().windows_in_active_workspace(&self.windows, space))
                 .find(|&wid| {

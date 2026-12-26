@@ -11740,6 +11740,67 @@ fn closing_a_tile_focuses_the_one_that_takes_its_place() {
 }
 
 #[test]
+fn closing_a_tile_focuses_the_one_that_takes_its_place_when_macos_picks_a_hidden_app() {
+    use crate::common::config::{AppWorkspaceRule, VirtualWorkspaceSettings};
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let hidden = WindowId::new(5, 1);
+    for case in ["activated first", "answered first", "closed first"] {
+        for index in 0..4 {
+            let mut apps = Apps::new();
+            let mut reactor = test_reactor_with_workspace_settings(&VirtualWorkspaceSettings {
+                app_rules: vec![AppWorkspaceRule {
+                    app_id: Some("com.testapp5".into()),
+                    workspace: Some(WorkspaceSelector::Index(1)),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            for pid in 1..=5 {
+                let id = WindowServerId::new(pid as u32 * 10_000 + 1);
+                let info = make_window_info(screen, Some(id), "Window", None);
+                apps.make_app_and_settle_on_screen(&mut reactor, screen, space, pid, vec![info]);
+                window_server::set_window_ordered_in_override(id, Some(true));
+            }
+            reactor.config.settings.auto_switch_workspace_on_activation = false;
+            reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+                workspace: None,
+                mode: LayoutMode::MasterStack,
+            });
+            apps.simulate_until_quiet(&mut reactor);
+            let tiles = test_layout(&mut reactor, space, screen);
+            let mut tiles: Vec<_> = tiles.into_iter().map(|(wid, _)| wid).collect();
+            assert_eq!(tiles.len(), 4);
+            come_forward(&mut reactor, space, tiles[index]);
+            apps.simulate_until_quiet(&mut reactor);
+            reactor.handle_event(Event::FocusInput);
+
+            let closed = tiles.remove(index);
+            let expected = *tiles.get(index).unwrap_or(&tiles[tiles.len() - 1]);
+            let wsid = reactor.test_window_server_id(closed);
+            window_server::set_window_ordered_in_override(wsid, Some(false));
+            let activated = Event::ApplicationGloballyActivated(hidden.pid);
+            let answered = Event::ApplicationActivated(hidden.pid, Quiet::No);
+            reactor.handle_events(match case {
+                "activated first" => vec![activated, Event::WindowClosed(wsid), answered],
+                "answered first" => vec![activated, answered, Event::WindowClosed(wsid)],
+                _ => vec![Event::WindowClosed(wsid), activated, answered],
+            });
+
+            let context = format!("{case}, {index}");
+            let pending = reactor.focus.pending().map(|intent| intent.window);
+            assert_eq!(pending, Some(expected), "{context}");
+            let engine = &reactor.layout_manager.layout_engine;
+            assert_eq!(engine.focused_window(), Some(expected), "{context}");
+            for pid in 1..=5 {
+                let id = WindowServerId::new(pid * 10_000 + 1);
+                window_server::set_window_ordered_in_override(id, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn minimizing_a_tile_keeps_the_focus_macos_chose() {
     let (minimized, native) = (WindowId::new(1, 1), WindowId::new(1, 3));
     for focus_first in [false, true] {
