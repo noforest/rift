@@ -1,7 +1,7 @@
 use tracing::{debug, warn};
 
 use super::{Changes, Presentation, REFUSAL_HOLD, Reactor, RefocusState, utils};
-use crate::actor::app::{AppInfo, WindowId, WindowInfo, pid_t};
+use crate::actor::app::{AppInfo, Quiet, WindowId, WindowInfo, pid_t};
 use crate::layout_engine::{LayoutCommand, LayoutEvent};
 use crate::model::virtual_workspace::WorkspaceContext;
 use crate::model::window_store::NativeFullscreenTransition;
@@ -436,6 +436,19 @@ impl Reactor {
             && self.window_in_non_active_workspace(space, window)
         {
             self.mark_urgent(changes, window);
+        }
+        // The app came forward to open this window, not for its hidden one, and the user has not
+        // moved on since.
+        if effects.source_workspace.is_none()
+            && self.window_is_standard(window)
+            && let Some(space) = self.assigned_space_for_window_id(window)
+            && !self.window_in_non_active_workspace(space, window)
+            && let Some((_, kept, at)) = self.kept_focus.take_if(|(pid, ..)| *pid == window.pid)
+            && at.elapsed() < REFUSAL_HOLD
+            && kept == self.layout_manager.layout_engine.focused_window()
+        {
+            self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, window));
+            self.stage_layout_focus(changes, Vec::new(), window, Quiet::No);
         }
         if let Some(space) = self.assigned_space_for_window_id(window)
             && effects.source_workspace.is_none()

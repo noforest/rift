@@ -6623,6 +6623,12 @@ fn refusing_an_app_bound_for_a_hidden_workspace_does_not_lock_it_out() {
     open(&mut reactor);
     assert!(reactor.urgent_windows.is_empty());
 
+    // Coming forward with that window does not count as insisting.
+    reactor.handle_event(Event::ApplicationMainWindowChanged(2, Some(opened), Quiet::No));
+    assert!(refuses(&mut reactor));
+    assert!(reactor.urgent_windows.remove(&opened));
+    assert!(reactor.refused_apps.is_empty());
+
     // An app that already has a window there: its workspace is marked at once.
     reactor.handle_event(Event::WindowMinimized(opened));
     assert!(refuses(&mut reactor));
@@ -6659,6 +6665,49 @@ fn refusing_an_app_bound_for_a_hidden_workspace_does_not_lock_it_out() {
     open(&mut reactor);
     assert!(reactor.urgent_windows.contains(&opened));
     window_server::set_window_ordered_in_override(WindowServerId::new(10_001), None);
+}
+
+#[test]
+fn window_opened_here_by_an_app_refused_for_its_hidden_one_takes_focus() {
+    let (hidden, current, opened, other) =
+        (WindowId::new(1, 1), WindowId::new(2, 1), WindowId::new(1, 2), WindowId::new(3, 1));
+    let id = WindowServerId::new(10_002);
+    // A window opened long after the refusal has nothing to do with it, and the user may have
+    // moved on.
+    for (secs, focused) in [(0, opened), (4, current), (2, other)] {
+        let (mut apps, mut reactor, _menu_rx, space) = urgent_context(1..=3, hidden, &[], current);
+        reactor.handle_event(Event::ApplicationGloballyActivated(hidden.pid));
+        reactor.handle_event(Event::ApplicationActivated(hidden.pid, Quiet::No));
+        // The keyboard is back before the window shows up.
+        apps.simulate_until_quiet(&mut reactor);
+        assert_eq!(reactor.main_window(), Some(current));
+        if let Some((_, _, refused_at)) = &mut reactor.kept_focus {
+            *refused_at = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+        }
+        if focused == other {
+            command(&mut reactor, other);
+            apps.simulate_until_quiet(&mut reactor);
+        }
+
+        window_server::set_window_spaces_override(id, Some(vec![space.get()]));
+        let frame = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        let info = make_window_info(frame, Some(id), "Opened", None);
+        reactor.handle_event(Event::WindowCreated(opened, info, None, None));
+        window_server::set_window_spaces_override(id, None);
+        assert!(reactor.test_active_workspace_windows(space).contains(&opened));
+        let requested = focus_requests(&mut apps);
+        assert_eq!(!requested.is_empty(), focused == opened, "{secs}: {requested:?}");
+        for (window, _, mode) in requested {
+            assert_eq!(window, opened);
+            assert!(matches!(mode, focus::FocusMode::Raise), "it opened behind the others");
+        }
+        let engine = &reactor.layout_manager.layout_engine;
+        assert_eq!(engine.focused_window(), Some(focused), "{secs}");
+        for window in [hidden, current, other] {
+            let id = reactor.test_window_server_id(window);
+            window_server::set_window_ordered_in_override(id, None);
+        }
+    }
 }
 
 #[test]

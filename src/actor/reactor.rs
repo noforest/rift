@@ -438,6 +438,8 @@ pub struct Reactor {
     urgent_windows: HashSet<WindowId>,
     /// Apps denied the keyboard before the window they came forward with exists.
     refused_apps: HashMap<pid_t, Instant>,
+    /// The last app denied the keyboard for a hidden window, and the window that kept it.
+    kept_focus: Option<(pid_t, Option<WindowId>, Instant)>,
     pending_space_change: Option<ForwardedSpaceState>,
     transient_focus: transient_focus::TransientFocusGuard,
     active_spaces: HashSet<SpaceId>,
@@ -561,6 +563,7 @@ impl Reactor {
             suppress_auto_workspace_switch_until_input: false,
             urgent_windows: HashSet::default(),
             refused_apps: HashMap::default(),
+            kept_focus: None,
             pending_space_change: None,
             spaces_tx: None,
             topology_guard: Default::default(),
@@ -5381,6 +5384,8 @@ impl Reactor {
         if !self.config.settings.auto_switch_workspace_on_activation {
             if self.keep_workspace_on_activation(changes, space) {
                 self.mark_urgent(changes, window);
+                let focused = self.layout_manager.layout_engine.focused_window();
+                self.kept_focus = Some((pid, focused, Instant::now()));
             }
             return true;
         }
