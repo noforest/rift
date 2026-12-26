@@ -72,7 +72,7 @@ impl FocusAuthority {
 pub enum FocusMode {
     AlreadyFocused,
     NativeFirst,
-    /// `NativeFirst` that also leaves the window order alone when it can.
+    /// Leaves the window order alone.
     NativeInPlace,
     Raise,
 }
@@ -94,6 +94,8 @@ pub(super) struct FocusPlan {
     pub focus_window: Option<(WindowId, Option<CGPoint>)>,
     pub focus_quiet: Quiet,
     pub pointer: bool,
+    /// Leave the window order alone.
+    pub in_place: bool,
 }
 
 pub(super) struct FocusIntent {
@@ -130,6 +132,8 @@ pub(super) struct FocusState {
     // Only issued operations can have late native effects. Keep a bounded
     // history while another intent is pending. Native events have no request ID.
     superseded: VecDeque<(WindowId, Instant)>,
+    /// The floats, bottom to top, as they will be once the latest explicit focus lands.
+    pub(super) restack: Vec<WindowId>,
 }
 
 impl FocusState {
@@ -172,6 +176,12 @@ impl FocusState {
             .is_some_and(|intent| intent.overview.is_some() && intent.space == Some(space))
     }
 
+    /// The window about to take focus, and whether a native call already focused it in place.
+    pub fn target(&self) -> Option<(WindowId, bool)> {
+        let intent = self.latest.as_ref()?;
+        Some((intent.window, intent.in_place && intent.execution.is_some()))
+    }
+
     pub fn pending(&self) -> Option<&FocusIntent> { self.latest.as_ref() }
 
     pub fn warp_authority(&mut self) -> Option<FocusAuthority> {
@@ -211,11 +221,17 @@ impl Reactor {
         self.focus.generation += 1;
         let generation = self.focus.generation;
         let now = Instant::now();
+        if plan.pointer {
+            plan.raise_windows.clear();
+        }
         if let Some((window, warp)) = plan.focus_window {
-            let force_raise = plan
-                .raise_windows
-                .iter()
-                .any(|batch| batch.contains(&window) && batch.len() > 1);
+            // A window focused in place has focus but may be covered.
+            let behind = self.main_window_tracker.in_place;
+            let mut force_raise = behind.is_some_and(|(focused, _)| focused == window)
+                || plan
+                    .raise_windows
+                    .iter()
+                    .any(|batch| batch.contains(&window) && batch.len() > 1);
             for batch in &mut plan.raise_windows {
                 let contained = batch.contains(&window);
                 batch.retain(|wid| *wid != window);
@@ -226,6 +242,21 @@ impl Reactor {
                 }
             }
             let space = overview.map(|(space, _)| space).or_else(|| self.focus_space(window));
+            // The focused window must end above any other windows being raised.
+            let mut in_place = plan.pointer
+                || plan.in_place
+                || plan.raise_windows.iter().all(Vec::is_empty)
+                    && space.is_some_and(|space| self.focus_keeps_floats_above(window, space));
+            if !plan.pointer
+                && plan.raise_windows.iter().all(Vec::is_empty)
+                && let Some(space) = space
+                && let Some(order) = self.restack(window, space, in_place)
+            {
+                plan.raise_windows =
+                    order.chunk_by(|a, b| a.pid == b.pid).map(<[_]>::to_vec).collect();
+                force_raise = true;
+                in_place |= !self.layout_manager.layout_engine.is_window_floating(window);
+            }
             self.focus.latest = Some(FocusIntent {
                 window,
                 pointer: plan.pointer,
@@ -243,9 +274,7 @@ impl Reactor {
                     && self.workspace_switch_manager.active_workspace_switch == space
                     && self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
                     && self.window_notify_tx.is_some(),
-                // The focused window must end above any other windows being raised.
-                in_place: plan.raise_windows.iter().all(Vec::is_empty)
-                    && space.is_some_and(|space| self.focus_keeps_floats_above(window, space)),
+                in_place,
                 warp,
                 overview: overview.map(|(_, stamp)| stamp),
             });
@@ -267,6 +296,41 @@ impl Reactor {
         } else {
             self.dispatch_focus();
         }
+    }
+
+    /// The windows to raise, bottom to top, so that the floats end above a tile and in order.
+    fn restack(
+        &mut self,
+        window: WindowId,
+        space: SpaceId,
+        in_place: bool,
+    ) -> Option<Vec<WindowId>> {
+        let floating = self.layout_manager.layout_engine.is_window_floating(window);
+        let interrupted = std::mem::take(&mut self.focus.restack);
+        let needed = !interrupted.is_empty() || !in_place && !floating;
+        let mut order: Vec<_> = self.floats(space).collect();
+        order.reverse();
+        // Floats still waiting to come back over a tile keep their previous order.
+        order.sort_by_key(|wid| {
+            interrupted.iter().position(|old| old == wid).unwrap_or(usize::MAX)
+        });
+        if floating && !in_place {
+            order.retain(|&wid| wid != window);
+            order.push(window);
+        }
+        if needed || floating {
+            self.focus.restack = order.clone();
+        }
+        if !needed || order.is_empty() {
+            return None;
+        }
+        if !floating {
+            order.insert(0, window);
+        } else if !in_place {
+            // Its own focus raises it.
+            order.pop();
+        }
+        Some(order)
     }
 
     fn focus_space(&self, window: WindowId) -> Option<SpaceId> {
@@ -303,12 +367,13 @@ impl Reactor {
             })
     }
 
-    /// Whether `window` has native focus and nothing else could be above it: no
-    /// floating window on its space and no earlier focus effect still landing.
+    /// Whether `window` has native focus and nothing else could be above it: not focused
+    /// in place, no floating window on its space and no earlier focus effect still landing.
     fn is_already_on_top(&self, window: WindowId, now: Instant) -> bool {
         self.focus_space(window).is_some_and(|space| {
             self.main_window_tracker.is_globally_frontmost(window.pid)
                 && self.main_window_tracker.native_focus_at(window, Some(space))
+                && self.main_window_tracker.in_place.is_none_or(|(focused, _)| focused != window)
                 && self.focus.superseded.iter().all(|(_, until)| *until <= now)
                 && !self.layout_manager.layout_engine.has_other_active_floating_window(
                     &self.windows,
@@ -352,15 +417,16 @@ impl Reactor {
     fn dispatch_focus(&mut self) {
         let Some(intent) = &mut self.focus.latest else { return };
         let window = intent.window;
-        let mode = if !intent.force_raise
+        let retry = intent.force_raise && !intent.in_place || intent.corrected;
+        let mode = if !retry
             && !intent.awaiting_activation
             && self.focus.superseded.iter().all(|(_, until)| *until <= Instant::now())
             && self.main_window_tracker.native_focus_at(window, intent.space)
         {
             FocusMode::AlreadyFocused
-        } else if intent.in_place && !intent.force_raise {
+        } else if intent.in_place {
             FocusMode::NativeInPlace
-        } else if intent.native_first && !intent.force_raise {
+        } else if intent.native_first && !retry {
             FocusMode::NativeFirst
         } else {
             FocusMode::Raise
@@ -390,6 +456,7 @@ impl Reactor {
     pub(super) fn focus_input(&mut self) {
         self.cancel_focus();
         self.focus.superseded.clear();
+        self.focus.restack.clear();
     }
 
     pub(super) fn expire_focus(&mut self, now: Instant) {
@@ -485,7 +552,16 @@ impl Reactor {
             if matches!(intent.execution, Some(FocusExecution::AxFallback(_))) {
                 intent.execution = Some(FocusExecution::AxFallback(window));
             }
-            self.reconcile_focus(true);
+            // Samples cannot tell a window focused in place from its sibling in front.
+            if intent.in_place
+                && !intent.corrected
+                && intent.execution.is_some()
+                && window.is_some_and(|window| window != intent.window)
+            {
+                self.retry_focus();
+            } else {
+                self.reconcile_focus(true);
+            }
         }
         false
     }
@@ -575,6 +651,7 @@ impl Reactor {
             let intent = self.focus.latest.take().unwrap();
             trace!(window = ?intent.window, age = ?intent.authority.focus_age(), "Native focus converged");
             intent.authority.finish();
+            self.focus.restack.clear();
             if let Some(stamp) = intent.overview {
                 self.overview_focus_outcome(stamp, true);
             }
@@ -615,16 +692,19 @@ impl Reactor {
                 }))
         {
             trace!(target = ?intent.window, ?observed, "Correcting native focus underneath the current presentation");
-            self.focus.generation += 1;
-            intent.authority.revoke();
-            intent.authority =
-                FocusAuthority::new(self.focus.generation, intent.authority.deadline);
-            intent.corrected = true;
-            intent.force_raise = true;
-            intent.sample_after = Instant::now();
-            intent.observed = None;
-            intent.execution = None;
-            self.dispatch_focus();
+            self.retry_focus();
         }
+    }
+
+    fn retry_focus(&mut self) {
+        let Some(intent) = &mut self.focus.latest else { return };
+        self.focus.generation += 1;
+        intent.authority.revoke();
+        intent.authority = FocusAuthority::new(self.focus.generation, intent.authority.deadline);
+        intent.corrected = true;
+        intent.sample_after = Instant::now();
+        intent.observed = None;
+        intent.execution = None;
+        self.dispatch_focus();
     }
 }

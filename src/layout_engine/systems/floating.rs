@@ -158,20 +158,6 @@ impl FloatingLayoutSystem {
         }
     }
 
-    pub(crate) fn cycle_windows(&self, layout: LayoutId) -> Vec<WindowId> {
-        if let Some((node, _)) = self.groups.focused_leaf(layout)
-            && let Some(parent) = node.parent(self.groups.map())
-            && self.groups.layout(parent).is_stacked()
-        {
-            return self
-                .groups
-                .windows_from(parent, Some(parent), true)
-                .filter(|&window| self.window_participates(window))
-                .collect();
-        }
-        self.groups.windows(layout, WindowQuery::Visible)
-    }
-
     fn directional_window(
         &self,
         layout: LayoutId,
@@ -756,7 +742,6 @@ mod tests {
         assert_ne!(system.frame(w(1)), system.frame(w(2)));
         stack(&mut system, layout);
         system.join_selection_with_direction(layout, Direction::Right);
-        assert_eq!(system.cycle_windows(layout), vec![w(1), w(2), w(3)]);
         system.add_window_after_selection(layout, w(5));
         system.update(WindowChange::Add(layout, w(6), None));
         assert_eq!(system.windows(layout, WindowQuery::Visible).len(), 4);
@@ -812,7 +797,6 @@ mod tests {
         stack(&mut system, layout);
         system.focus(layout, Focus::Select(w(1))).handled;
         system.join_selection_with_direction(layout, Direction::Right);
-        assert_eq!(system.cycle_windows(layout), vec![w(1), w(2), w(3)]);
         assert_eq!(system.frame(w(4)), Some(rect(770., 40.)));
         let bytes = ron::to_string(&system).unwrap();
         let mut restored: FloatingLayoutSystem = ron::from_str(&bytes).unwrap();

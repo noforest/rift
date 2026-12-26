@@ -2322,9 +2322,7 @@ impl State {
             // Select AXMain before make-key so activation doesn't restore another
             // window on a different display.
             // Once the app is active, this also orders the window front.
-            let in_place = matches!(mode, FocusMode::NativeInPlace)
-                && self.main_window == Some(wid)
-                && server.is_some_and(|server| window_server::leads_inactive_app(self.pid, server));
+            let in_place = matches!(mode, FocusMode::NativeInPlace);
             if !in_place && let Err(error) = window.elem.set_bool_attribute("AXMain", true) {
                 debug!(?wid, ?error, "Failed to select AX main window");
             }
@@ -2334,10 +2332,14 @@ impl State {
             let made_key = server.is_some_and(|server| {
                 trace!(?wid, age = ?authority.focus_age(), "Invoking native make-key");
                 let start = Instant::now();
-                let result =
-                    window_server::make_key_window_while(self.pid, server, !in_place, || {
-                        authority.is_current()
-                    });
+                let authorized = || authority.is_current();
+                let result = if in_place {
+                    let main = self.main_window.and_then(|main| self.windows.get(&main));
+                    let main = main.and_then(|main| main.window_server_id).unwrap_or(server);
+                    window_server::make_key_window_in_place(self.pid, server, main, authorized)
+                } else {
+                    window_server::make_key_window_while(self.pid, server, authorized)
+                };
                 trace!(?wid, elapsed = ?start.elapsed(), ?result, "Focus make-key returned");
                 result.is_ok()
             });
@@ -2348,6 +2350,9 @@ impl State {
                 // Activation can already bring the destination to the front.
                 // The reactor will request an AX raise if verification disagrees.
                 return Ok(FocusExecution::NativeOnly);
+            }
+            if in_place {
+                return Ok(FocusExecution::Failed);
             }
             if let Err(error) = window.elem.raise() {
                 if !made_key || matches!(error, AxError::Ax(AXError::InvalidUIElement)) {

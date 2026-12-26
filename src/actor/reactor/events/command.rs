@@ -35,6 +35,10 @@ impl Reactor {
             &multiple
         };
         let is_move_node = matches!(cmd, LayoutCommand::MoveNode(_));
+        let toggles_floating = matches!(
+            cmd,
+            LayoutCommand::ToggleWindowFloating | LayoutCommand::ToggleWindowFloatingWithOptions(_)
+        );
         let is_resize = matches!(
             cmd,
             LayoutCommand::ResizeWindowGrow(_)
@@ -230,6 +234,13 @@ impl Reactor {
         }
         if moves_workspace_membership && response.changed {
             changes.membership_for(source);
+            // Focus still on its way to a window that is now hidden would switch workspaces.
+            if self.focus.pending().is_some_and(|intent| {
+                let space = intent.space;
+                space.is_some_and(|space| self.window_in_non_active_workspace(space, intent.window))
+            }) {
+                self.cancel_focus();
+            }
         }
         if let Some(space) = destination
             && is_workspace_switch
@@ -245,6 +256,15 @@ impl Reactor {
         let fallback = (is_workspace_switch && !moves_workspace_membership)
             .then_some(destination)
             .flatten();
+        if toggles_floating
+            && let Some(space) = edit_space
+            && let Some(window) = response.focus_window
+            && !self.layout_manager.layout_engine.is_window_floating(window)
+        {
+            // A float made tiled is still in front of the others: have them raised over it.
+            self.focus.restack = self.floats(space).collect();
+            self.focus.restack.reverse();
+        }
         self.reconcile_layout_response(changes, response, fallback);
         if is_move_node {
             changes.post_arrange_mouse_warp = post_arrange_mouse_warp;

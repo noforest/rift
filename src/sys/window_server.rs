@@ -1055,23 +1055,8 @@ pub fn key_focused_window(space: SpaceId) -> Option<WindowId> {
     if cg_ok(unsafe { SLPSGetKeyFocusProcess(&mut psn, &mut fallback) }).is_err() {
         return None;
     }
-    front_window(&psn, space)
-}
-
-/// Whether `pid` is in the background with `wsid` as its front window.
-pub(crate) fn leads_inactive_app(pid: pid_t, wsid: WindowServerId) -> bool {
-    let mut front = ProcessSerialNumber::default();
-    let Ok(psn) = ProcessSerialNumber::for_pid(pid) else { return false };
-    cg_ok(unsafe { _SLPSGetFrontProcess(&mut front) }).is_ok()
-        && psn != front
-        && window_space(wsid)
-            .and_then(|space| front_window(&psn, space))
-            .is_some_and(|window| window.idx.get() == wsid.as_u32())
-}
-
-fn front_window(psn: &ProcessSerialNumber, space: SpaceId) -> Option<WindowId> {
     let mut owner = 0;
-    if unsafe { SLSGetConnectionIDForPSN(*G_CONNECTION, psn, &mut owner) } != 0 || owner == 0 {
+    if unsafe { SLSGetConnectionIDForPSN(*G_CONNECTION, &psn, &mut owner) } != 0 || owner == 0 {
         return None;
     }
 
@@ -1207,16 +1192,50 @@ pub fn space_is_fullscreen(sid: u64) -> bool { unsafe { SLSSpaceGetType(*G_CONNE
 
 // credit: https://github.com/Hammerspoon/hammerspoon/issues/370#issuecomment-545545468
 pub fn make_key_window(pid: pid_t, wsid: WindowServerId) -> Result<(), CGError> {
-    make_key_window_while(pid, wsid, true, || true)
+    make_key_window_while(pid, wsid, || true)
 }
 
 pub(crate) fn make_key_window_while(
     pid: pid_t,
     wsid: WindowServerId,
-    click: bool,
     authorized: impl Fn() -> bool,
 ) -> Result<(), CGError> {
-    make_key_window_with_psn(ProcessSerialNumber::for_pid(pid)?, wsid, click, authorized)
+    make_key_window_with_psn(ProcessSerialNumber::for_pid(pid)?, wsid, true, authorized)
+}
+
+/// Give `wsid` the keyboard without changing the window order. `main` is the main window of
+/// its app. As yabai's `window_manager_focus_window_without_raise`, minus the click.
+pub(crate) fn make_key_window_in_place(
+    pid: pid_t,
+    wsid: WindowServerId,
+    main: WindowServerId,
+    authorized: impl Fn() -> bool,
+) -> Result<(), CGError> {
+    let psn = ProcessSerialNumber::for_pid(pid)?;
+    let is_front = || {
+        let mut front = ProcessSerialNumber::default();
+        cg_ok(unsafe { _SLPSGetFrontProcess(&mut front) }).is_ok() && psn == front
+    };
+    // An app that is already active only changes its key window when it is activated again.
+    if is_front() && authorized() {
+        let mut event = [0u8; 0x100];
+        event[0x04] = 0xf8;
+        event[0x08] = 0x0d;
+        event[0x8a] = 0x02;
+        event[0x3c..0x40].copy_from_slice(&main.0.to_le_bytes());
+        cg_ok(unsafe { SLPSPostEventRecordTo(&psn, event.as_ptr()) })?;
+        // Some apps mix up the two records without a pause. AutoRaise waits as long.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        if !is_front() {
+            // Another app came forward meanwhile: it keeps the keyboard.
+            return Err(CGError::Failure);
+        }
+        event[0x8a] = 0x01;
+        event[0x3c..0x40].copy_from_slice(&wsid.0.to_le_bytes());
+        // Finish the pair even on supersession: the app would stay inactive.
+        cg_ok(unsafe { SLPSPostEventRecordTo(&psn, event.as_ptr()) })?;
+    }
+    make_key_window_with_psn(psn, wsid, false, authorized)
 }
 
 fn make_key_window_with_psn(

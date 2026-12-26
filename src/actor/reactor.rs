@@ -76,9 +76,7 @@ use crate::sys::executor::Executor;
 use crate::sys::geometry::{CGRectDef, CGRectExt, SameAs};
 pub use crate::sys::screen::ScreenInfo;
 use crate::sys::screen::{SpaceId, order_visible_spaces_by_position};
-use crate::sys::window_server::{
-    self, WindowServerId, WindowServerInfo, window_level, window_sub_level,
-};
+use crate::sys::window_server::{self, WindowServerId, WindowServerInfo};
 
 pub type Sender = actor::Sender<Event>;
 type Receiver = actor::Receiver<Event>;
@@ -1025,6 +1023,22 @@ impl Reactor {
         }
     }
 
+    /// A drag brings a floating window to the front, but not a tile over the floating ones.
+    fn focus_dragged_window(
+        &mut self,
+        changes: &mut Changes,
+        window: WindowId,
+        space: Option<SpaceId>,
+    ) {
+        if let Some(space) = space {
+            self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, window));
+        }
+        self.stage_focus(changes, window);
+        if let Some(plan) = &mut changes.focus {
+            plan.in_place = !self.layout_manager.layout_engine.is_window_floating(window);
+        }
+    }
+
     fn begin_native_drag(
         &mut self,
         window: WindowId,
@@ -1594,6 +1608,7 @@ impl Reactor {
         {
             return Ok(());
         }
+        self.main_window_tracker.resolve_in_place(&mut event, self.focus.target());
         let previous_native_focus = self.main_window_tracker.window_server_focus();
         let raised_window = self.main_window_tracker.handle_event(&event);
         match event {
@@ -2217,6 +2232,7 @@ impl Reactor {
                     }
                     MouseAction::None => return Ok(()),
                 };
+                self.focus_dragged_window(changes, window, space);
                 self.drag_manager.actor.begin_modifier(source, button, point, action);
                 self.drag_manager.sync_preview();
                 return Ok(());
@@ -2428,12 +2444,14 @@ impl Reactor {
                 // sibling would hide it.
                 if self.main_window().is_some_and(|main| {
                     main.pid == window.pid && !self.windows.contains_window(main)
-                }) || !self.should_raise_on_mouse_over(window, active_space)
+                }) || !self.can_focus_on_mouse_over(window, active_space)
                 {
                     return Ok(());
                 }
-                let is_main = self.main_window() == Some(window)
-                    || crate::sys::app::is_own_window_focused(window);
+                // A pending intent is for another window here, and may already have taken focus.
+                let is_main = self.focus.pending().is_none()
+                    && (self.main_window() == Some(window)
+                        || crate::sys::app::is_own_window_focused(window));
                 if is_main && self.layout_manager.layout_engine.focused_window() == Some(window) {
                     return Ok(());
                 }
@@ -5221,13 +5239,7 @@ impl Reactor {
         })
     }
 
-    // Returns true if the window should be raised on mouse over considering
-    // active workspace membership and potential occlusion of floating windows above it.
-    pub(crate) fn should_raise_on_mouse_over(&self, wid: WindowId, space: Option<SpaceId>) -> bool {
-        let Some(window) = self.windows.window(wid) else {
-            return false;
-        };
-
+    fn can_focus_on_mouse_over(&self, wid: WindowId, space: Option<SpaceId>) -> bool {
         if !self.windows.is_admitted(wid) || !self.windows.can_place_window(wid) {
             trace!(
                 ?wid,
@@ -5236,10 +5248,8 @@ impl Reactor {
             return false;
         }
 
-        let candidate_frame = window.frame_monotonic;
-
         if matches!(self.menu_state, MenuState::Open(_)) {
-            trace!(?wid, "Skipping autoraise while menu open");
+            trace!(?wid, "Skipping mouse focus while menu open");
             return false;
         }
 
@@ -5259,83 +5269,6 @@ impl Reactor {
         ) {
             trace!("Ignoring mouse over window {:?} - not in active workspace", wid);
             return false;
-        }
-
-        let Some(candidate_wsid) = window.info.sys_id else {
-            return true;
-        };
-
-        let engine = &self.layout_manager.layout_engine;
-        let floating = engine.is_window_floating(wid);
-        // A tile must not cover any part of a floating window or dialog. Floating
-        // windows may overlap each other, but never hide one completely.
-        let would_cover = |other: WindowId, state: &WindowState| {
-            let floats = engine.is_window_floating(other)
-                && engine.workspaces().is_window_in_active_workspace(&self.windows, space, other);
-            let dialog = state
-                .info
-                .sys_id
-                .and_then(|id| self.transient_focus.windows.get(&id))
-                .is_some_and(|dialog| dialog.visible);
-            (floats || dialog)
-                && if floating {
-                    candidate_frame.contains_rect(state.frame_monotonic)
-                } else {
-                    focus::overlaps(&candidate_frame, &state.frame_monotonic)
-                }
-        };
-        // Native stacking order matters only if this raise could cover one.
-        let could_occlude = self.windows.iter_windows().any(|(other, state)| {
-            other != wid && state.info.sys_id.is_some() && would_cover(other, state)
-        });
-        if !could_occlude {
-            return true;
-        }
-
-        let order = {
-            let space_id = space.get();
-            crate::sys::window_server::space_window_list_for_connection(&[space_id], 0, false)
-        };
-        let candidate_u32 = candidate_wsid.as_u32();
-        // Focus verification would raise the candidate if a sibling were above it.
-        let mut above = order.iter().take_while(|&&id| id != candidate_u32);
-        if self.focus_keeps_floats_above(wid, space)
-            && above.all(|&id| {
-                let above = self.windows.tracked_window_id(WindowServerId::new(id));
-                above.is_none_or(|above| above.pid != wid.pid)
-            })
-        {
-            return true;
-        }
-        let mut candidate_levels = None;
-
-        for above_u32 in order {
-            if above_u32 == candidate_u32 {
-                break;
-            }
-
-            let above_wsid = WindowServerId::new(above_u32);
-            let Some(above_wid) = self.windows.tracked_window_id(above_wsid) else {
-                continue;
-            };
-
-            if !self.windows.window(above_wid).is_some_and(|state| would_cover(above_wid, state)) {
-                continue;
-            }
-
-            let (candidate_level, candidate_sub_level) =
-                *candidate_levels.get_or_insert_with(|| {
-                    (window_level(candidate_u32), window_sub_level(candidate_u32))
-                });
-            let above_level = window_level(above_u32);
-            let above_sub_level = window_sub_level(above_u32);
-            if candidate_level
-                .zip(above_level)
-                .is_some_and(|(candidate, above)| candidate == above)
-                && candidate_sub_level == above_sub_level
-            {
-                return false;
-            }
         }
 
         true
@@ -5937,6 +5870,14 @@ impl Reactor {
             }
         }
         if let Some(window) = window {
+            let switches = &self.workspace_switch_manager;
+            let switching = switches.active_workspace_switch == Some(space)
+                && switches.pending_workspace_switch_origin.is_some();
+            // The user did not ask for this window, so it only comes forward if nothing shows it.
+            let in_place = !switching
+                && (workspace_switch
+                    && self.layout_manager.layout_engine.focused_window() == Some(window)
+                    || self.is_showing_float(space, window));
             self.layout_manager.layout_engine.commit_workspace_focus(
                 &mut self.windows,
                 space,
@@ -5944,6 +5885,9 @@ impl Reactor {
             );
             if !workspace_switch || self.main_window() != Some(window) {
                 self.stage_layout_focus(changes, Vec::new(), window, Quiet::Yes);
+                if let Some(plan) = &mut changes.focus {
+                    plan.in_place = in_place;
+                }
             }
         }
     }
@@ -6244,12 +6188,29 @@ impl Reactor {
         if engine.active_layout_mode_at(space) == crate::common::config::LayoutMode::Floating {
             return None;
         }
+        self.floats(space).find(|&wid| wid != except)
+    }
+
+    /// Whether `window` floats and no window in front, such as one stacked with it, hides it.
+    /// Stacked windows can differ slightly in size.
+    fn is_showing_float(&self, space: SpaceId, window: WindowId) -> bool {
+        let frame = |wid| self.windows.window(wid).map(|state| state.frame_monotonic);
+        let Some(target) = frame(window) else { return false };
+        let floats: Vec<_> = self.floats(space).collect();
+        floats.iter().position(|&wid| wid == window).is_some_and(|index| {
+            floats[..index].iter().filter_map(|&wid| frame(wid)).all(|front| {
+                front.intersection(&target).area() <= 0.9 * target.area()
+            })
+        })
+    }
+
+    /// The floating windows of the active workspace, front to back.
+    fn floats(&self, space: SpaceId) -> impl Iterator<Item = WindowId> {
         window_server::space_window_list_for_connection(&[space.get()], 0, false)
             .into_iter()
             .filter_map(|id| self.windows.tracked_window_id(WindowServerId::new(id)))
-            .find(|&wid| {
-                wid != except
-                    && engine.is_window_floating(wid)
+            .filter(move |&wid| {
+                self.layout_manager.layout_engine.is_window_floating(wid)
                     && self.windows.can_place_window(wid)
                     && self.is_workspace_focus_candidate(space, wid)
             })

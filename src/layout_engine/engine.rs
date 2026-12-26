@@ -2561,7 +2561,11 @@ impl LayoutEngine {
                 self.floating.set_last_focus(Some(wid));
                 debug!("Removed window {:?} from tiling tree, now floating", wid);
             }
-            return EventResponse::default();
+            return EventResponse {
+                raise_windows: vec![wid],
+                focus_window: Some(wid),
+                ..EventResponse::default()
+            };
         }
 
         if let LayoutCommand::ToggleFullscreen | LayoutCommand::ToggleFullscreenWithinGaps =
@@ -2675,29 +2679,19 @@ impl LayoutEngine {
             LayoutCommand::NextWindow | LayoutCommand::PrevWindow => {
                 let forward = matches!(command, LayoutCommand::NextWindow);
                 let system = &self.workspaces[workspace_id].layout_system;
-                let is_stack = matches!(system, LayoutSystemKind::Stack(_));
-                let windows = if let LayoutSystemKind::Floating(system) = system {
-                    system.cycle_windows(layout)
-                } else if is_stack && is_floating {
-                    self.active_floating_windows_in_workspace(window_store, space)
-                } else {
-                    // A stack shows one window at a time, so cycle its hidden members too.
-                    let query = if is_stack {
-                        WindowQuery::All
-                    } else {
-                        WindowQuery::Visible
-                    };
-                    let mut windows = self.filter_active_workspace_windows(
-                        window_store,
-                        space,
-                        system.windows(layout, query),
-                    );
-                    if !is_stack {
-                        windows
-                            .extend(self.active_floating_windows_in_workspace(window_store, space));
-                    }
-                    windows
+                // Stacks show one window at a time, so cycle their hidden members too.
+                let query = match system {
+                    LayoutSystemKind::Stack(_) | LayoutSystemKind::Floating(_) => WindowQuery::All,
+                    _ => WindowQuery::Visible,
                 };
+                let mut windows = self.filter_active_workspace_windows(
+                    window_store,
+                    space,
+                    system.windows(layout, query),
+                );
+                let mut floats = self.active_floating_windows_in_workspace(window_store, space);
+                floats.retain(|window| !windows.contains(window));
+                windows.extend(floats);
                 let focus_window = if let Some(idx) =
                     windows.iter().position(|&w| Some(w) == self.focused_window)
                 {

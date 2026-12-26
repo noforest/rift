@@ -14,6 +14,9 @@ pub(crate) struct MainWindowTracker {
     window_server_focus_authoritative: bool,
     native_space: Option<SpaceId>,
     sampled_at: Option<Instant>,
+    /// The window last focused without a raise, and the front window of its app, which
+    /// WindowServer reports as focused instead.
+    pub(super) in_place: Option<(WindowId, WindowId)>,
 }
 
 struct AppState {
@@ -106,7 +109,49 @@ impl MainWindowTracker {
         None
     }
 
+    /// Correct the window that `event` reports as focused when `in_place` has focus behind it.
+    /// `target` is the window about to take focus, and whether it was just focused in place.
+    pub(super) fn resolve_in_place(
+        &mut self,
+        event: &mut Event,
+        target: Option<(WindowId, bool)>,
+    ) {
+        match event {
+            Event::WindowServerFocusChanged(window, ..)
+            | Event::FocusVerified(_, _, Some(window), _) => {
+                match target {
+                    Some((target, true)) if target.pid == window.pid => {
+                        self.in_place = Some((target, *window));
+                    }
+                    Some((target, false)) if target == *window => self.in_place = None,
+                    _ => {}
+                }
+                // Any other window came to the front by itself.
+                self.in_place = self.in_place.filter(|(_, front)| front == window);
+                if let Some((focused, _)) = self.in_place {
+                    *window = focused;
+                }
+            }
+            &mut Event::ApplicationMainWindowChanged(pid, Some(main), _) => {
+                if target.is_none()
+                    && let Some(space) = self.native_space
+                    && let Some((focused, front)) = self.in_place
+                    && focused.pid == pid
+                    && focused != main
+                {
+                    // The app moved focus, possibly to its front window: no sample would tell.
+                    // A late event can come first, so follow the next one too.
+                    self.in_place = Some((main, front));
+                    let _ = self.handle_event(event);
+                    *event = Event::WindowServerFocusChanged(main, space, None);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn replace_window(&mut self, wid: WindowId, replacement: Option<WindowId>) {
+        self.in_place = self.in_place.filter(|&(focused, front)| wid != focused && wid != front);
         if self.window_server_focus == Some(wid) {
             self.window_server_focus = None;
         }
