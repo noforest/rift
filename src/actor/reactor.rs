@@ -4684,6 +4684,12 @@ impl Reactor {
             window_spaces,
             focused_window,
         });
+        if !matches!(self.stale_cleanup_state, StaleCleanupState::Suppressed)
+            && !self.is_mission_control_active()
+            && !self.is_in_drag()
+        {
+            self.retire_background_tabs(changes, pid, &known_visible);
+        }
         changes.refresh_notifications = true;
     }
 

@@ -12012,6 +12012,57 @@ fn native_tab_opened_or_selected_on_a_hidden_workspace_keeps_its_groups_slot() {
     );
 }
 
+/// "Merge All Windows", or a tab that joins a window Rift is still moving.
+#[test]
+fn windows_merged_into_native_tabs_give_up_their_slots() {
+    // (tabs in the window that stays, the other one is minimized, on a hidden workspace)
+    for (tabbed, minimized, hidden_workspace) in [
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+        let (merged, stays) = (WindowId::new(1, 1), WindowId::new(1, 2));
+        if hidden_workspace {
+            reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+            apps.simulate_until_quiet(&mut reactor);
+        }
+        if minimized {
+            reactor.handle_event(Event::WindowMinimized(merged));
+        }
+        let mut info = reactor.windows.window(stays).unwrap().info.clone();
+        info.frame = reactor.windows.window(stays).unwrap().frame_monotonic;
+        info.has_native_tabs = tabbed;
+        let wsid = reactor.windows.window(merged).unwrap().info.sys_id.unwrap();
+        window_server::set_window_ordered_in_override(info.sys_id.unwrap(), Some(true));
+        window_server::set_window_ordered_in_override(wsid, Some(false));
+        reactor.handle_event(Event::WindowServerHidden(wsid));
+        if hidden_workspace {
+            reactor.discover_test_windows(1, vec![(stays, info)], vec![stays]);
+        } else {
+            // Tests say an omitted window is closed, which macOS does not say of a tab's.
+            reactor.windows.window_mut(stays).unwrap().info = info;
+            reactor.retire_background_tabs(&mut Changes::default(), 1, &[stays]);
+        }
+        window_server::set_window_ordered_in_override(wsid, None);
+
+        let gone = tabbed && !minimized;
+        assert_eq!(reactor.windows.contains_window(merged), !gone);
+        assert!(reactor.windows.contains_window(stays));
+        if gone {
+            if hidden_workspace {
+                reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+                apps.simulate_until_quiet(&mut reactor);
+            }
+            assert_eq!(test_layout(&mut reactor, space, screen), vec![(stays, screen)]);
+        }
+    }
+}
+
 #[test]
 fn native_tab_switches_in_two_groups_preserve_each_groups_slot() {
     let (_apps, mut reactor, screen, space, first, second) = native_tab_layout_fixture();

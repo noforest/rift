@@ -1,7 +1,8 @@
 use objc2_core_foundation::CGRect;
 use tracing::debug;
 
-use super::{Reactor, WindowId, WindowInfo, WindowState};
+use super::{Changes, Reactor, WindowId, WindowInfo, WindowState};
+use crate::actor::app::pid_t;
 use crate::sys::window_server;
 #[cfg(not(test))]
 use crate::sys::window_server::WindowServerId;
@@ -83,6 +84,45 @@ impl Reactor {
         self.windows.mark_window_visible(incoming_wsid);
         self.replace_window_identity(old, incoming, Some(old_wsid));
         debug!(?old, ?incoming, "Replaced native tab in existing layout slot");
+    }
+
+    /// A window merged into another one as a tab is ordered out and omitted by AX, but not
+    /// closed. Only its group keeps a slot. `visible` are the windows AX just listed.
+    pub(super) fn retire_background_tabs(
+        &mut self,
+        changes: &mut Changes,
+        pid: pid_t,
+        visible: &[WindowId],
+    ) {
+        let groups: Vec<_> = visible
+            .iter()
+            .filter(|wid| {
+                self.windows.window(**wid).is_some_and(|window| window.info.has_native_tabs)
+            })
+            .filter_map(|wid| self.assigned_space_for_window_id(*wid))
+            .filter(|space| self.is_space_active(*space))
+            .collect();
+        let background: Vec<_> = self
+            .windows
+            .window_ids_for_pid(pid)
+            .filter(|wid| !visible.contains(wid))
+            .filter(|wid| {
+                self.windows.window(*wid).is_some_and(|window| {
+                    !window.info.is_minimized
+                        && window
+                            .info
+                            .sys_id
+                            .is_some_and(|id| window_server::window_ordered_in(id) == Some(false))
+                }) && self.windows.native_fullscreen_record_for_window(*wid).is_none()
+                    && self
+                        .assigned_space_for_window_id(*wid)
+                        .is_some_and(|space| groups.contains(&space))
+            })
+            .collect();
+        for wid in background {
+            debug!(?wid, "Retiring a window that became a background tab");
+            self.retire_window(changes, wid);
+        }
     }
 
     /// Keep the old slot until the coalesced AX inventory can identify the new
