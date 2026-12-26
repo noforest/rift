@@ -40,7 +40,8 @@ mouse_hides_on_focus = true
 #focus_follows_mouse_disable_hotkey = "Fn"
 
 # Follow app activation and same-app window focus to another workspace.
-# Disable this to keep the current workspace when focus changes.
+# Disable this to keep the current workspace and focus, and highlight the other
+# workspace in the menu bar instead.
 auto_switch_workspace_on_activation = true
 
 # Prevent certain apps from stealing focus/causing workspace switches

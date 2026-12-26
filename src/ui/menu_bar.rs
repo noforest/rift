@@ -784,7 +784,7 @@ fn render_inputs<'a>(
                     MenuBarDisplayMode::All => {
                         settings.show_empty || workspace.window_count > 0 || workspace.is_active
                     }
-                    MenuBarDisplayMode::Active => workspace.is_active,
+                    MenuBarDisplayMode::Active => workspace.is_active || workspace.is_urgent,
                 })
                 .map(move |workspace| WorkspaceRenderInput {
                     display_uuid: &display.display_uuid,
@@ -823,6 +823,7 @@ struct WorkspaceRenderKey {
     fullscreen_brackets: bool,
     show_windows: bool,
     is_active: bool,
+    is_urgent: bool,
     window_count: usize,
     window_frames: Vec<[u64; 4]>,
 }
@@ -839,6 +840,7 @@ impl MenuIconRenderKey {
                 fullscreen_brackets: input.fullscreen_brackets,
                 show_windows: input.show_windows,
                 is_active: input.workspace.is_active,
+                is_urgent: input.workspace.is_urgent,
                 window_count: input
                     .show_windows
                     .then_some(input.workspace.window_count)
@@ -877,6 +879,7 @@ impl MenuIconRenderKey {
                     && key.fullscreen_brackets == input.fullscreen_brackets
                     && key.show_windows == input.show_windows
                     && key.is_active == input.workspace.is_active
+                    && key.is_urgent == input.workspace.is_urgent
                     && (!input.show_windows || key.window_count == input.workspace.window_count)
                     && (!input.show_windows
                         || (key.window_frames.len() == input.workspace.windows.len()
@@ -1611,6 +1614,7 @@ mod layout_library_tests {
             name: name.to_owned(),
             layout_mode: layout.to_owned(),
             is_active: active,
+            is_urgent: false,
             window_count: 0,
             windows: Vec::new(),
             has_fullscreen: false,
@@ -1892,6 +1896,11 @@ mod layout_library_tests {
                 assert_eq!(cells[1].fill_alpha, 0.0);
                 assert_eq!(cells[3].fill_alpha, 0.0);
             }
+            let mut urgent = self::displays();
+            urgent[0].workspaces[1].is_urgent = true;
+            let urgent = build_layout(&render_inputs(&urgent, &settings), &attrs);
+            let fill = urgent.workspaces[1].fill_alpha;
+            assert!(fill > cells[1].fill_alpha && fill < 1.0);
             let spacing = if display_style == WorkspaceDisplayStyle::Label {
                 LABEL_SPACING
             } else {
@@ -2025,6 +2034,9 @@ mod layout_library_tests {
         assert!(key.matches_inputs(&render_inputs(&base, &settings)));
         let mut changed = base.clone();
         changed[1].workspaces[0].is_active = false;
+        assert!(!key.matches_inputs(&render_inputs(&changed, &settings)));
+        changed = base.clone();
+        changed[0].workspaces[1].is_urgent = true;
         assert!(!key.matches_inputs(&render_inputs(&changed, &settings)));
         changed = base.clone();
         changed.reverse();
@@ -2174,6 +2186,7 @@ impl MenuBarPreview {
             name: name.into(),
             layout_mode: "bsp".into(),
             is_active: i == 1,
+            is_urgent: false,
             window_count: windows.len(),
             windows,
             has_fullscreen: name == "Reading",
@@ -2201,6 +2214,7 @@ impl MenuBarPreview {
                         name: "Mail".into(),
                         layout_mode: "bsp".into(),
                         is_active: true,
+                        is_urgent: false,
                         window_count: 1,
                         windows: vec![frame(0.0, 0.0, 1200.0, 800.0)],
                         has_fullscreen: false,
@@ -2355,6 +2369,8 @@ fn build_layout(
         let fill_alpha = if input.show_windows {
             if workspace.is_active {
                 1.0
+            } else if workspace.is_urgent {
+                0.7
             } else if workspace.window_count > 0 {
                 0.45
             } else {
@@ -2362,6 +2378,8 @@ fn build_layout(
             }
         } else if workspace.is_active {
             1.0
+        } else if workspace.is_urgent {
+            0.35
         } else {
             0.0
         };
@@ -2532,7 +2550,7 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
                 corner_radius,
             );
             foreground.colorWithAlphaComponent(workspace.fill_alpha).setFill();
-            if is_label {
+            if is_label && workspace.fill_alpha == 1.0 {
                 foreground.setFill();
             }
             CGContext::fill_path(Some(cg));
@@ -2540,7 +2558,7 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
 
         // SwiftUI's strokeBorder is entirely inside the cell; an active
         // label is a solid shape without an additional outline.
-        if !is_label || workspace.fill_alpha == 0.0 {
+        if !is_label || workspace.fill_alpha < 1.0 {
             let inset = if is_label {
                 LABEL_BORDER_WIDTH / 2.0
             } else {
@@ -2614,7 +2632,7 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
                     + label_line.descent;
 
             CGContext::save_g_state(Some(cg));
-            if workspace.fill_alpha > 0.0 || !workspace.windows.is_empty() {
+            if workspace.fill_alpha == 1.0 || !workspace.windows.is_empty() {
                 CGContext::set_blend_mode(Some(cg), CGBlendMode::DestinationOut);
                 CGContext::set_rgb_fill_color(Some(cg), 1.0, 1.0, 1.0, 1.0);
             } else {

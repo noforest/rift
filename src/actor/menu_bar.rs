@@ -27,6 +27,7 @@ pub struct Workspace {
     pub name: String,
     pub layout_mode: String,
     pub is_active: bool,
+    pub is_urgent: bool,
     pub window_count: usize,
     pub windows: Vec<CGRect>,
     pub has_fullscreen: bool,
@@ -428,6 +429,7 @@ pub(crate) fn sig(update: &Update) -> u64 {
             workspace.name.hash(&mut hash);
             workspace.layout_mode.hash(&mut hash);
             workspace.is_active.hash(&mut hash);
+            workspace.is_urgent.hash(&mut hash);
             workspace.window_count.hash(&mut hash);
             workspace.has_fullscreen.hash(&mut hash);
             workspace.windows.len().hash(&mut hash);
@@ -457,6 +459,7 @@ mod tests {
             name: "main".to_string(),
             layout_mode: layout_mode.to_string(),
             is_active: true,
+            is_urgent: false,
             window_count: 1,
             windows: Vec::new(),
             has_fullscreen: false,

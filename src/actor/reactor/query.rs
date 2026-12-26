@@ -355,6 +355,10 @@ impl Reactor {
             .map(|(index, id)| {
                 let workspace = &store[id];
                 let is_active = store.active_workspace(space) == Some(id);
+                let is_urgent = self
+                    .urgent_windows
+                    .iter()
+                    .any(|&window| self.windows.workspace_for_window(window) == Some(id));
                 let mut windows = Vec::new();
                 if !show_text || (show_fullscreen && is_active) {
                     windows = self.windows.workspace_windows(id);
@@ -366,7 +370,7 @@ impl Reactor {
                 let window_count = windows.len();
                 let has_fullscreen = engine.workspace_has_fullscreen(space, id, &windows);
                 let mut frames = Vec::new();
-                if show_layout && (!active_only || is_active) && !windows.is_empty() {
+                if show_layout && (!active_only || is_active || is_urgent) && !windows.is_empty() {
                     let target = WorkspaceTarget { id, space };
                     let positions = self.logical_window_positions(target);
                     windows.sort_by_key(|wid| {
@@ -395,6 +399,7 @@ impl Reactor {
                     index,
                     name: workspace.name.clone(),
                     is_active,
+                    is_urgent,
                     window_count,
                     windows: frames,
                     has_fullscreen,

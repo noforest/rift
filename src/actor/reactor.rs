@@ -427,6 +427,8 @@ pub struct Reactor {
     stale_cleanup_state: StaleCleanupState,
     refocus_state: RefocusState,
     suppress_auto_workspace_switch_until_input: bool,
+    /// Windows that came forward on a hidden workspace, until it is shown.
+    urgent_windows: HashSet<WindowId>,
     pending_space_change: Option<ForwardedSpaceState>,
     transient_focus: transient_focus::TransientFocusGuard,
     active_spaces: HashSet<SpaceId>,
@@ -548,6 +550,7 @@ impl Reactor {
             stale_cleanup_state: StaleCleanupState::Enabled,
             refocus_state: RefocusState::None,
             suppress_auto_workspace_switch_until_input: false,
+            urgent_windows: HashSet::default(),
             pending_space_change: None,
             spaces_tx: None,
             topology_guard: Default::default(),
@@ -3034,6 +3037,16 @@ impl Reactor {
                 changes.arrange(space, policy).layout_changed |= changed;
             }
         }
+        let marked = self.urgent_windows.len();
+        let workspaces = self.layout_manager.layout_engine.workspaces();
+        self.urgent_windows.retain(|&window| {
+            self.windows.workspace_for_window(window).is_some_and(|id| {
+                workspaces
+                    .workspace_space(id)
+                    .is_some_and(|space| workspaces.active_workspace(space) != Some(id))
+            })
+        });
+        changes.refresh_menu |= self.urgent_windows.len() != marked;
         let arrange = !blocked && changes.has_layouts();
         let layout_changed = arrange && self.commit_layouts(&mut changes);
         if arrange && dragging {
@@ -5363,14 +5376,13 @@ impl Reactor {
         windows.next().is_none().then_some(window)
     }
 
+    /// Follow `window` to its hidden workspace or, with the setting off, mark that
+    /// workspace urgent and give the keyboard back.
     fn auto_switch_to_window_workspace(
         &mut self,
         changes: &mut Changes,
         window: Option<WindowId>,
     ) -> bool {
-        if !self.config.settings.auto_switch_workspace_on_activation {
-            return false;
-        }
         let Some(window) = window.filter(|wid| self.window_is_standard(*wid)) else {
             return false;
         };
@@ -5450,6 +5462,10 @@ impl Reactor {
             return false;
         }
 
+        if !self.config.settings.auto_switch_workspace_on_activation {
+            self.keep_workspace_on_activation(changes, window, space);
+            return true;
+        }
         debug!(?workspace, pid, "Auto-switching to focused window's workspace");
         let rollback = self.capture_auto_switch_rollback(space, workspace, window);
         self.store_current_floating_positions(space);
@@ -5470,6 +5486,45 @@ impl Reactor {
         changes.arrange(Some(space), Presentation::WorkspaceSwitch);
         self.reconcile_layout_response(changes, response, None);
         true
+    }
+
+    /// Give the keyboard back instead of following `window`, and mark it urgent unless
+    /// macOS chose it because the focused window went away.
+    fn keep_workspace_on_activation(
+        &mut self,
+        changes: &mut Changes,
+        window: WindowId,
+        space: SpaceId,
+    ) {
+        let space = self.workspace_command_space().unwrap_or(space);
+        let engine = &self.layout_manager.layout_engine;
+        let focused = engine.focused_window();
+        if let Some(gone) = focused.filter(|&wid| self.is_ordered_out(wid)) {
+            let next = engine
+                .is_window_floating(gone)
+                .then(|| self.top_float(space, gone))
+                .flatten()
+                .into_iter()
+                .chain(engine.workspaces().windows_in_active_workspace(&self.windows, space))
+                .find(|&wid| {
+                    self.windows.can_place_window(wid)
+                        && self.is_workspace_focus_candidate(space, wid)
+                        && !self.is_ordered_out(wid)
+                });
+            // With no other window, the departure itself focuses the desktop.
+            changes.fallback_focus = next.map(|next| (space, Some(next)));
+            return;
+        }
+        let occupied = engine
+            .workspaces()
+            .active_workspace(space)
+            .is_some_and(|id| self.windows.workspace_has_active_window(id));
+        if focused.is_some() || !occupied {
+            debug!(?window, "Marking the workspace of an activated window urgent");
+            self.urgent_windows.insert(window);
+            changes.refresh_menu = true;
+        }
+        changes.fallback_focus = Some((space, focused));
     }
 
     fn is_ordered_out(&self, window: WindowId) -> bool {

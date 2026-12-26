@@ -795,6 +795,7 @@ pub struct Settings {
     #[setting(ignore)]
     pub focus_follows_mouse_disable_hotkey: Option<HotkeySpec>,
     /// Follow app activation and same-app window focus to another workspace.
+    /// When off, that workspace is highlighted in the menu bar instead.
     #[serde(default = "yes")]
     #[setting(
         label = "Switch workspace on app activation",

@@ -426,7 +426,8 @@ impl Reactor {
     ) {
         if let Some(space) = self.assigned_space_for_window_id(window)
             && effects.source_workspace.is_none()
-            && !effects.names_workspace
+            && (!effects.names_workspace
+                || !self.config.settings.auto_switch_workspace_on_activation)
             && self.window_in_non_active_workspace(space, window)
             && self.focus.pending().is_none()
             && self.main_window_tracker.is_globally_frontmost(window.pid)
