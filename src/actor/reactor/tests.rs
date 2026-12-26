@@ -7924,6 +7924,71 @@ fn mouse_hit_missing_from_inventory_refreshes_its_owner_once() {
     ));
 }
 
+/// The pids of the apps Rift asked to manage since the last call.
+fn discovered_apps(wm_rx: &mut actor::Receiver<WmEvent>) -> Vec<pid_t> {
+    use crate::actor::wm_controller::AppDiscoverySource::WindowServer;
+    std::iter::from_fn(|| wm_rx.try_recv().ok())
+        .filter_map(|(_, event)| match event {
+            WmEvent::AppLaunch(pid, _, WindowServer) => Some(pid),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn hovering_a_window_of_an_unknown_app_discovers_it_then_focuses_it() {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    let (wm_tx, mut wm_rx) = actor::channel();
+    reactor.channels.wm_sender = Some(wm_tx);
+    let native = |id, layer, size| WindowServerInfo {
+        id: WindowServerId::new(id),
+        pid: 2,
+        layer,
+        frame: CGRect::new(CGPoint::ZERO, size),
+        min_frame: CGSize::ZERO,
+        max_frame: CGSize::ZERO,
+        attributes: Default::default(),
+    };
+    let size = CGSize::new(400., 300.);
+    for ignored in [native(20002, 25, size), native(20003, 0, CGSize::new(20., 20.))] {
+        reactor.windows.track_window_server_info(ignored);
+        reactor.handle_event(Event::MouseMoved(ignored.id));
+        assert!(discovered_apps(&mut wm_rx).is_empty());
+    }
+
+    let window = native(20001, 0, size);
+    reactor.windows.track_window_server_info(window);
+    reactor.handle_event(Event::MouseMoved(window.id));
+    reactor.handle_event(Event::MouseMoved(window.id));
+    assert_eq!(discovered_apps(&mut wm_rx), [2]);
+
+    // The pointer is still on the window when its app registers.
+    reactor.handle_events(apps.make_app(2, make_windows(1)));
+    apps.simulate_until_quiet(&mut reactor);
+    reactor.handle_event(Event::WindowServerFocusChanged(WindowId::new(1, 1), space, None));
+    apps.requests();
+    assert!(hover_focuses(&mut apps, &mut reactor, WindowId::new(2, 1)));
+    assert!(discovered_apps(&mut wm_rx).is_empty());
+}
+
+#[test]
+fn focusing_a_window_of_an_unknown_app_discovers_it_once() {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    let (wm_tx, mut wm_rx) = actor::channel();
+    reactor.channels.wm_sender = Some(wm_tx);
+    // The pid of every window the test WindowServer reports.
+    let window = WindowId::new(1234, 615);
+    reactor.handle_event(Event::WindowServerFocusChanged(window, space, None));
+    reactor.handle_event(Event::WindowServerFocusChanged(window, space, None));
+    assert_eq!(discovered_apps(&mut wm_rx), [1234]);
+}
+
 #[test]
 fn mouse_over_current_focus_skips_space_queries() {
     let (mut reactor, window, wsid, space, _, _) = reactor_with_window_on_space1();

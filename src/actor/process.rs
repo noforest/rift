@@ -31,11 +31,11 @@ unsafe extern "C" {
     fn GetProcessPID(psn: *const ProcessSerialNumber, pid: *mut pid_t) -> OSStatus;
 }
 
-fn app_info_for_pid(pid: pid_t) -> AppInfo {
+pub(crate) fn app_info_for_pid(pid: pid_t) -> AppInfo {
     if let Some(app) = NSRunningApplication::with_process_id(pid) {
         AppInfo::from(&*app)
     } else {
-        warn!("Carbon event: failed to resolve NSRunningApplication for pid {pid}, falling back");
+        warn!("Failed to resolve NSRunningApplication for pid {pid}, falling back");
         AppInfo {
             bundle_id: None,
             localized_name: None,

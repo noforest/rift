@@ -3,11 +3,9 @@ use tracing::debug;
 use super::super::{Changes, Reactor};
 use crate::actor::reactor::SpaceEventKind;
 use crate::actor::spaces::ForwardedSpaceState;
-use crate::actor::wm_controller::WmEvent;
 use crate::common::collections::HashSet;
 use crate::model::space_activation::{SpaceActivationConfig, SpaceActivationPolicy};
 use crate::model::window_store::NativeDeparture;
-use crate::sys::app::AppInfo;
 use crate::sys::screen::SpaceId;
 use crate::sys::window_server::WindowServerId;
 
@@ -244,17 +242,8 @@ impl Reactor {
             if self.apps.contains_key(&pid) {
                 self.cover_new_window(pid, sid);
                 changes.inventory(pid);
-            } else if let Some(wm) = &self.channels.wm_sender
-                && let Some(app) =
-                    objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(
-                        pid,
-                    )
-            {
-                wm.send(WmEvent::AppLaunch(
-                    pid,
-                    AppInfo::from(&*app),
-                    crate::actor::wm_controller::AppDiscoverySource::WindowServer,
-                ));
+            } else {
+                self.discover_app(pid);
             }
         }
     }

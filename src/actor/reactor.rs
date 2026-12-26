@@ -57,7 +57,7 @@ use crate::actor::app::{
 use crate::actor::drag::{DragKind, ModifierDrag};
 use crate::actor::reactor::events::window_discovery;
 use crate::actor::spaces::ForwardedSpaceState;
-use crate::actor::wm_controller::WmEvent;
+use crate::actor::wm_controller::{AppDiscoverySource, WmEvent};
 use crate::actor::{self, menu_bar, stack_line};
 use crate::common::collections::{HashMap, HashSet};
 use crate::common::config::{Config, LayoutMode, MouseAction};
@@ -661,6 +661,26 @@ impl Reactor {
         if app.handle.send(Request::RefreshWindowInventory(token)).is_ok() {
             self.window_inventory_manager.in_flight.insert(pid, token);
             self.window_inventory_manager.pending.remove(&pid);
+        }
+    }
+
+    fn discover_app(&self, pid: pid_t) {
+        if let Some(wm) = &self.channels.wm_sender {
+            let info = crate::actor::process::app_info_for_pid(pid);
+            wm.send(WmEvent::AppLaunch(pid, info, AppDiscoverySource::WindowServer));
+        }
+    }
+
+    /// An accessory app is only discovered by its windows, and one that was already there
+    /// never appears.
+    fn discover_app_of_window(&self, info: WindowServerInfo) {
+        let size = info.frame.size;
+        if info.layer == 0
+            && size.width.min(size.height) > 0.0
+            && size.width.max(size.height) >= 50.0
+            && !self.apps.contains_key(&info.pid)
+        {
+            self.discover_app(info.pid);
         }
     }
 
@@ -1776,6 +1796,16 @@ impl Reactor {
                     // Recover stale admission before the cached-layout-focus
                     // fast path as well, without rescanning excluded windows.
                     self.request_window_inventory(window.pid);
+                    let wsid = WindowServerId::new(window.idx.get());
+                    if previous_native_focus != Some(window)
+                        && !self.apps.contains_key(&window.pid)
+                        && let Some(info) = self
+                            .windows
+                            .get_window_server_info(wsid)
+                            .or_else(|| window_server::get_window(wsid))
+                    {
+                        self.discover_app_of_window(info);
+                    }
                 }
                 if self.windows.contains_window(window)
                     && self.is_space_active(reported_space)
@@ -2473,6 +2503,7 @@ impl Reactor {
                         && !self.window_inventory_manager.in_flight.contains_key(&info.pid)
                     {
                         self.request_window_inventory(info.pid);
+                        self.discover_app_of_window(info);
                     }
                     return Ok(());
                 }
