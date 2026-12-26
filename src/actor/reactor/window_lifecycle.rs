@@ -1,6 +1,6 @@
 use tracing::{debug, warn};
 
-use super::{Changes, Presentation, Reactor, RefocusState, utils};
+use super::{Changes, Presentation, REFUSAL_HOLD, Reactor, RefocusState, utils};
 use crate::actor::app::{AppInfo, WindowId, WindowInfo, pid_t};
 use crate::layout_engine::{LayoutCommand, LayoutEvent};
 use crate::model::virtual_workspace::WorkspaceContext;
@@ -428,6 +428,15 @@ impl Reactor {
         window: WindowId,
         effects: AppRuleEffects,
     ) {
+        if effects.source_workspace.is_none()
+            && self.window_is_standard(window)
+            && let Some(refused_at) = self.refused_apps.remove(&window.pid)
+            && refused_at.elapsed() < REFUSAL_HOLD
+            && let Some(space) = self.assigned_space_for_window_id(window)
+            && self.window_in_non_active_workspace(space, window)
+        {
+            self.mark_urgent(changes, window);
+        }
         if let Some(space) = self.assigned_space_for_window_id(window)
             && effects.source_workspace.is_none()
             && (!effects.names_workspace

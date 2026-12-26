@@ -6401,6 +6401,162 @@ fn app_coming_forward_on_a_hidden_workspace_highlights_it_until_shown() {
 }
 
 #[test]
+fn app_bound_for_a_hidden_workspace_loses_the_keyboard_before_its_window_exists() {
+    use crate::common::config::{AppWorkspaceRule, VirtualWorkspaceSettings};
+    let rule = |workspace, title_substring| AppWorkspaceRule {
+        app_id: Some("com.testapp2".into()),
+        workspace: Some(WorkspaceSelector::Index(workspace)),
+        title_substring,
+        ..Default::default()
+    };
+    // (rule, setting, app already running, focused window still there, refused)
+    for (rule, auto_switch, running, ordered_in, refused) in [
+        (rule(1, None), false, true, true, true),
+        (rule(1, None), false, false, true, true),
+        (rule(1, None), true, true, true, false),
+        (rule(0, None), false, true, true, false),
+        (rule(1, Some("Window".into())), false, true, true, false),
+        (rule(1, None), false, true, false, false),
+    ] {
+        let case = format!("{rule:?}, {auto_switch}, {running}, {ordered_in}");
+        let mut apps = Apps::new();
+        let mut reactor = test_reactor_with_workspace_settings(&VirtualWorkspaceSettings {
+            app_rules: vec![rule],
+            ..Default::default()
+        });
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        let (current, opened) = (WindowId::new(1, 1), WindowId::new(2, 1));
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+        reactor.config.settings.auto_switch_workspace_on_activation = auto_switch;
+        come_forward(&mut reactor, space, current);
+        apps.simulate_until_quiet(&mut reactor);
+        reactor.handle_event(Event::FocusInput);
+        let id = reactor.test_window_server_id(current);
+        window_server::set_window_ordered_in_override(id, Some(ordered_in));
+
+        if running {
+            reactor.handle_events(apps.make_app(2, vec![]));
+        }
+        reactor.handle_event(Event::ApplicationGloballyActivated(2));
+        if !running {
+            reactor.handle_events(apps.make_app(2, vec![]));
+        }
+        reactor.handle_event(Event::ApplicationActivated(2, Quiet::No));
+        let pending = reactor.focus.pending().map(|intent| intent.window);
+        assert_eq!(pending, refused.then_some(current), "{case}");
+
+        if refused {
+            // The keyboard is back before the window shows up.
+            come_forward(&mut reactor, space, current);
+            assert!(!reactor.main_window_tracker.is_globally_frontmost(2), "{case}");
+            let mut info = make_window(1);
+            info.sys_id = Some(WindowServerId::new(20_001));
+            reactor.handle_event(Event::WindowCreated(opened, info, None, None));
+            assert!(reactor.urgent_windows.contains(&opened), "{case}");
+            assert!(reactor.refused_apps.is_empty(), "{case}");
+            let engine = &reactor.layout_manager.layout_engine;
+            assert_eq!(engine.workspaces().active_workspace_idx(space), Some(0), "{case}");
+            assert_eq!(engine.focused_window(), Some(current), "{case}");
+        }
+        window_server::set_window_ordered_in_override(id, None);
+    }
+}
+
+#[test]
+fn refusing_an_app_bound_for_a_hidden_workspace_does_not_lock_it_out() {
+    use crate::common::config::{AppWorkspaceRule, VirtualWorkspaceSettings};
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let (current, opened) = (WindowId::new(1, 1), WindowId::new(2, 1));
+    let ago = |secs| Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
+    let setup = |running| {
+        let mut apps = Apps::new();
+        let mut reactor = test_reactor_with_workspace_settings(&VirtualWorkspaceSettings {
+            app_rules: vec![AppWorkspaceRule {
+                app_id: Some("com.testapp2".into()),
+                workspace: Some(WorkspaceSelector::Index(1)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+        reactor.config.settings.auto_switch_workspace_on_activation = false;
+        window_server::set_window_ordered_in_override(WindowServerId::new(10_001), Some(true));
+        if running {
+            reactor.handle_events(apps.make_app(2, vec![]));
+        }
+        (apps, reactor)
+    };
+    let open = |reactor: &mut Reactor| {
+        let mut info = make_window(1);
+        info.sys_id = Some(WindowServerId::new(20_001));
+        reactor.handle_event(Event::WindowCreated(opened, info, None, None));
+    };
+    // Whether the app is denied the keyboard when it comes forward.
+    let refuses = |reactor: &mut Reactor| {
+        come_forward(reactor, space, current);
+        reactor.handle_event(Event::FocusInput);
+        reactor.handle_event(Event::ApplicationGloballyActivated(2));
+        reactor.handle_event(Event::ApplicationActivated(2, Quiet::No));
+        reactor.focus.pending().is_some()
+    };
+
+    // The user insists, unlike an app that activates itself again at once; not for ever.
+    let (_apps, mut reactor) = setup(true);
+    for (last_refusal, refused) in [(None, true), (Some(0), true), (Some(2), false), (Some(4), true)]
+    {
+        if let Some(secs) = last_refusal {
+            reactor.refused_apps.insert(2, ago(secs));
+        }
+        assert_eq!(refuses(&mut reactor), refused, "{last_refusal:?}");
+    }
+
+    // A window opened long after the refusal has nothing to do with it.
+    reactor.refused_apps.insert(2, ago(4));
+    come_forward(&mut reactor, space, current);
+    open(&mut reactor);
+    assert!(reactor.urgent_windows.is_empty());
+
+    // An app that already has a window there: its workspace is marked at once.
+    reactor.handle_event(Event::WindowMinimized(opened));
+    assert!(refuses(&mut reactor));
+    assert!(reactor.urgent_windows.contains(&opened));
+    assert!(reactor.refused_apps.is_empty());
+
+    // A minimized window on the shown workspace, or an open popover, belongs here.
+    let shown = reactor.test_workspace(space, 0);
+    reactor.layout_manager.layout_engine.workspaces_mut().assign_window_to_workspace(
+        &mut reactor.windows,
+        space,
+        opened,
+        shown,
+    );
+    assert!(!refuses(&mut reactor));
+    let (_apps, mut reactor) = setup(true);
+    reactor.transient_focus.native(WindowServerId::new(29_999), 2, space, true);
+    assert!(!refuses(&mut reactor));
+
+    // Refused before Rift attaches to it, however long its launch takes.
+    let (mut apps, mut reactor) = setup(false);
+    come_forward(&mut reactor, space, current);
+    reactor.handle_event(Event::FocusInput);
+    reactor.handle_event(Event::ApplicationGloballyActivated(2));
+    reactor.commit_test(|reactor, changes| {
+        reactor.refuse_activation_before_window(changes, 2, AppInfo {
+            bundle_id: Some("com.testapp2".into()),
+            localized_name: None,
+        });
+    });
+    assert_eq!(reactor.focus.pending().map(|intent| intent.window), Some(current));
+    reactor.refused_apps.insert(2, ago(9));
+    reactor.handle_events(apps.make_app(2, vec![]));
+    open(&mut reactor);
+    assert!(reactor.urgent_windows.contains(&opened));
+    window_server::set_window_ordered_in_override(WindowServerId::new(10_001), None);
+}
+
+#[test]
 fn successor_of_a_gone_window_is_not_urgent() {
     let (successor, gone, other) = (WindowId::new(1, 1), WindowId::new(2, 1), WindowId::new(3, 1));
     // Rift can hear of the departure before, after or halfway through the activation.
