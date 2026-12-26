@@ -8848,6 +8848,115 @@ fn returning_to_a_stack_keeps_its_tile_below_the_floats() {
     assert!(matches!(mode, focus::FocusMode::NativeInPlace));
 }
 
+/// `covered_tile`, with a window of app 3 on the second workspace.
+fn covered_tile_and_other_workspace() -> (Apps, Reactor) {
+    let (mut apps, mut reactor) = covered_tile();
+    let (space, other) = (SpaceId::new(1), WindowId::new(3, 1));
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let info = make_window_info(screen, Some(WindowServerId::new(30001)), "Other", None);
+    apps.make_app_and_settle(&mut reactor, 3, vec![info]);
+    window_server::set_window_spaces_override(WindowServerId::new(30001), Some(vec![1]));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, other));
+    reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
+        workspace: WorkspaceSelector::Index(1),
+        follow: false,
+        window_id: None,
+    });
+    apps.simulate_until_quiet(&mut reactor);
+    let float = WindowId::new(2, 1);
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, float));
+    reactor.handle_event(Event::ApplicationGloballyActivated(float.pid));
+    reactor.handle_event(Event::WindowServerFocusChanged(float, space, None));
+    reactor.handle_event(Event::FocusInput);
+    apps.requests();
+    (apps, reactor)
+}
+
+/// Switch workspaces and let the focus land. Returns the windows it raises, then the focus.
+fn switch_workspace(
+    apps: &mut Apps,
+    reactor: &mut Reactor,
+    index: usize,
+) -> (Vec<WindowId>, WindowId, focus::FocusMode) {
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(index));
+    let landed = finish_stacking(apps, reactor);
+    let window = landed.1;
+    reactor.handle_event(Event::ApplicationGloballyActivated(window.pid));
+    reactor.handle_event(Event::WindowServerFocusChanged(window, SpaceId::new(1), None));
+    apps.requests();
+    landed
+}
+
+#[test]
+fn returning_to_a_workspace_restores_its_focus_without_raising() {
+    let (tile, float) = (WindowId::new(1, 1), WindowId::new(2, 1));
+    for (case, focused) in
+        [("opened", float), ("command", float), ("hover", float), ("hover", tile)]
+    {
+        let (mut apps, mut reactor) = covered_tile_and_other_workspace();
+        if case != "opened" {
+            assert!(hover_focuses(&mut apps, &mut reactor, tile));
+        }
+        if case == "command" {
+            command(&mut reactor, float);
+            finish_stacking(&mut apps, &mut reactor);
+        } else if case == "hover" && focused == float {
+            assert!(hover_focuses(&mut apps, &mut reactor, float));
+        }
+        for _ in 0..2 {
+            switch_workspace(&mut apps, &mut reactor, 1);
+            let (raised, window, mode) = switch_workspace(&mut apps, &mut reactor, 0);
+            assert_eq!((raised, window), (vec![], focused), "{case}");
+            assert!(matches!(mode, focus::FocusMode::NativeInPlace), "{case}: {mode:?}");
+        }
+        window_server::set_space_window_list_for_connection_override(None);
+    }
+}
+
+#[test]
+fn returning_to_a_workspace_without_its_last_float_focuses_the_tile() {
+    let (tile, float) = (WindowId::new(1, 1), WindowId::new(2, 1));
+    for closed in [true, false] {
+        let (mut apps, mut reactor) = covered_tile_and_other_workspace();
+        switch_workspace(&mut apps, &mut reactor, 1);
+        if closed {
+            reactor.handle_event(Event::WindowDestroyed(float));
+        } else {
+            let engine = &mut reactor.layout_manager.layout_engine;
+            let space = SpaceId::new(1);
+            let third = engine.workspaces_mut().workspace_id_at(space, Some(2)).unwrap();
+            engine.workspaces_mut().assign_window_to_workspace(
+                &mut reactor.windows,
+                space,
+                float,
+                third,
+            );
+        }
+        apps.requests();
+        let (raised, window, _) = switch_workspace(&mut apps, &mut reactor, 0);
+        window_server::set_space_window_list_for_connection_override(None);
+        assert_eq!((raised, window), (vec![], tile), "closed: {closed}");
+    }
+}
+
+#[test]
+fn returning_to_a_lower_float_keeps_the_order_of_the_floats() {
+    let (mut apps, mut reactor, space) = stack_under_floats();
+    reactor.window_notify_tx = Some(actor::channel().0);
+    let (tile, next, low, high) =
+        (WindowId::new(1, 1), WindowId::new(1, 2), WindowId::new(2, 1), WindowId::new(3, 1));
+    set_window_order(&reactor, &[high, low, tile, next]);
+    // As after a hover, which leaves the order alone.
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, low));
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+    apps.simulate_until_quiet(&mut reactor);
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    let (raised, focused, mode) = finish_stacking(&mut apps, &mut reactor);
+    window_server::set_space_window_list_for_connection_override(None);
+    assert_eq!((raised, focused), (vec![], low));
+    assert!(matches!(mode, focus::FocusMode::NativeInPlace));
+}
+
 #[test]
 fn a_float_made_tiled_goes_below_the_other_floats() {
     let (mut apps, mut reactor, space) = stack_under_floats();

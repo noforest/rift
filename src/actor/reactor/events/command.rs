@@ -491,14 +491,19 @@ impl Reactor {
         if !self.is_space_active(space) {
             return;
         }
-        let target = self.last_focused_window_in_space(space).or_else(|| {
-            self.layout_manager
-                .layout_engine
-                .workspaces()
-                .windows_in_active_workspace(&self.windows, space)
-                .into_iter()
-                .next()
-        });
+        // A float that closed leaves no last focused window: return to the selected tile.
+        let selected = self.layout_manager.layout_engine.selected_window(space);
+        let target = self
+            .last_focused_window_in_space(space)
+            .or_else(|| selected.filter(|&window| self.windows.can_place_window(window)))
+            .or_else(|| {
+                self.layout_manager
+                    .layout_engine
+                    .workspaces()
+                    .windows_in_active_workspace(&self.windows, space)
+                    .into_iter()
+                    .next()
+            });
         if let Some(window) = target {
             self.activate_display_context(changes, space);
             self.cancel_focus();

@@ -1105,7 +1105,7 @@ impl LayoutEngine {
 
     fn apply_focus_response(
         &mut self,
-        _window_store: &mut WindowStore,
+        window_store: &mut WindowStore,
         space: SpaceId,
         ws_id: VirtualWorkspaceId,
         layout: LayoutId,
@@ -1114,12 +1114,22 @@ impl LayoutEngine {
         if let Some(wid) = response.focus_window {
             self.focused_window = Some(wid);
             if self.floating.is_floating(wid) {
-                self.floating.set_last_focus(Some(wid));
+                self.record_float_focus(window_store, space, wid);
             } else {
                 let _ =
                     self.workspaces[ws_id].layout_system.focus(layout, Focus::Select(wid)).handled;
                 self.workspaces.set_last_focused_window(space, ws_id, Some(wid));
             }
+        }
+    }
+
+    fn record_float_focus(&mut self, window_store: &WindowStore, space: SpaceId, wid: WindowId) {
+        self.floating.set_last_focus(Some(wid));
+        // A late focus event must not change what a hidden workspace focuses on return.
+        if self.is_active_workspace_window(window_store, space, wid)
+            && let Some(ws_id) = self.workspaces.active_workspace(space)
+        {
+            self.workspaces.set_last_focused_window(space, ws_id, Some(wid));
         }
     }
 
@@ -2327,7 +2337,7 @@ impl LayoutEngine {
                 }
                 if self.floating.is_floating(wid) {
                     self.focused_window = Some(wid);
-                    self.floating.set_last_focus(Some(wid));
+                    self.record_float_focus(window_store, space, wid);
                 } else if let Some((ws_id, layout)) = self.workspaces.active_layout_for_space(space)
                 {
                     if !self.workspaces[ws_id].layout_system.contains_window(layout, wid) {

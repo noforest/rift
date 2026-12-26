@@ -5783,7 +5783,7 @@ impl Reactor {
             self.activate_display_context(changes, record.departing_space);
             changes.fallback_focus = Some((record.departing_space, None));
         } else {
-            self.reconcile_layout_response(changes, response, None);
+            self.reconcile_layout_response(changes, response, Some(record.switched_space));
         }
         true
     }
@@ -5963,11 +5963,15 @@ impl Reactor {
             let switches = &self.workspace_switch_manager;
             let switching = switches.active_workspace_switch == Some(space)
                 && switches.pending_workspace_switch_origin.is_some();
+            let engine = &self.layout_manager.layout_engine;
             // The user did not ask for this window, so it only comes forward if nothing shows it.
-            let in_place = !switching
-                && (workspace_switch
-                    && self.layout_manager.layout_engine.focused_window() == Some(window)
-                    || self.is_showing_float(space, window));
+            // A switch keeps the order, but a tile can need a raise above its stack siblings.
+            let in_place = if switching {
+                engine.is_window_floating(window)
+            } else {
+                workspace_switch && engine.focused_window() == Some(window)
+                    || self.is_showing_float(space, window)
+            };
             self.layout_manager.layout_engine.commit_workspace_focus(
                 &mut self.windows,
                 space,
