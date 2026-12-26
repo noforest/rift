@@ -193,7 +193,7 @@ impl FocusState {
 }
 
 /// Windows moved off the screen keep one point on it, which does not count.
-pub(super) fn overlaps(a: &CGRect, b: &CGRect) -> bool {
+pub(crate) fn overlaps(a: &CGRect, b: &CGRect) -> bool {
     let overlap = a.intersection(b).size;
     overlap.width > 1. && overlap.height > 1.
 }

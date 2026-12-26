@@ -2345,7 +2345,23 @@ impl State {
                 let result = if in_place {
                     let main = self.main_window.and_then(|main| self.windows.get(&main));
                     let main = main.and_then(|main| main.window_server_id).unwrap_or(server);
-                    window_server::make_key_window_in_place(self.pid, server, main, authorized)
+                    // A busy app must not hold the focus for the usual second.
+                    let app = AXUIElement::application(self.pid);
+                    unsafe { app.set_messaging_timeout(0.05) };
+                    let is_key = || {
+                        // The focused window alone can be an answer from before the activation.
+                        app.frontmost().unwrap_or(false)
+                            && app.focused_window().is_ok_and(|focused| {
+                                WindowServerId::try_from(&focused).is_ok_and(|id| id == server)
+                            })
+                    };
+                    window_server::make_key_window_in_place(
+                        self.pid,
+                        server,
+                        main,
+                        is_key,
+                        authorized,
+                    )
                 } else {
                     window_server::make_key_window_while(self.pid, server, authorized)
                 };

@@ -8545,6 +8545,119 @@ fn a_hover_that_loses_focus_retries_in_place() {
     assert_eq!(retried, behind);
 }
 
+/// The only tile, of app 1, under a float of app 2 that has just opened with focus.
+fn tile_under_a_new_float(discovered: bool) -> (Apps, Reactor, SpaceId) {
+    use crate::common::config::{AppWorkspaceRule, VirtualWorkspaceSettings};
+    let mut apps = Apps::new();
+    let mut reactor = test_reactor_with_workspace_settings(&VirtualWorkspaceSettings {
+        app_rules: vec![AppWorkspaceRule {
+            app_id: Some("com.testapp2".into()),
+            floating: Some(true),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    let float = WindowId::new(2, 1);
+    if discovered {
+        let id = WindowServerId::new(20001);
+        let frame = CGRect::new(CGPoint::new(200., 200.), CGSize::new(400., 400.));
+        let info = make_window_info(frame, Some(id), "Float", None);
+        apps.make_app_and_settle(&mut reactor, 2, vec![info]);
+        assert!(reactor.layout_manager.layout_engine.is_window_floating(float));
+        window_server::set_window_spaces_override(id, Some(vec![1]));
+    } else {
+        reactor.handle_events(apps.make_app(2, vec![]));
+    }
+    let id = reactor.test_window_server_id(WindowId::new(1, 1));
+    window_server::set_window_spaces_override(id, Some(vec![1]));
+    apps.simulate_until_quiet(&mut reactor);
+    come_forward(&mut reactor, space, float);
+    reactor.handle_event(Event::FocusInput);
+    reactor.main_window_tracker.frontmost_since = None;
+    reactor.window_notify_tx = Some(actor::channel().0);
+    reactor.config.settings.focus_follows_mouse = true;
+    apps.requests();
+    (apps, reactor, space)
+}
+
+/// Hover `window` and return the generation of its focus, which must keep the window order.
+fn hover_in_place(apps: &mut Apps, reactor: &mut Reactor, window: WindowId) -> u64 {
+    hover(reactor, window);
+    let requests = apps.requests();
+    assert!(!requests.iter().any(|request| matches!(request, Request::Stack(..))));
+    let mut focuses = requests.into_iter().filter_map(|request| match request {
+        Request::Focus(window, authority, mode) => Some((window, authority.generation, mode)),
+        _ => None,
+    });
+    let Some((focused, generation, focus::FocusMode::NativeInPlace)) = focuses.next() else {
+        panic!("a hover must focus in place")
+    };
+    assert_eq!(focused, window);
+    assert!(focuses.next().is_none());
+    generation
+}
+
+#[test]
+fn hovering_between_a_tile_and_a_new_float_over_it_never_changes_their_order() {
+    let (tile, float) = (WindowId::new(1, 1), WindowId::new(2, 1));
+    for discovered in [false, true] {
+        let (mut apps, mut reactor, space) = tile_under_a_new_float(discovered);
+        // Rift cannot focus a window that it does not know.
+        let hovered: &[_] = if discovered { &[tile, float, tile] } else { &[tile] };
+        for &window in hovered {
+            let generation = hover_in_place(&mut apps, &mut reactor, window);
+            let result = focus::FocusExecution::NativeOnly;
+            reactor.handle_event(Event::FocusExecuted(window, generation, result));
+            come_forward(&mut reactor, space, window);
+            assert!(reactor.focus.pending().is_none(), "{window:?}");
+            assert_eq!(reactor.main_window(), Some(window));
+            assert!(!apps.requests().iter().any(|request| {
+                matches!(request, Request::Focus(..) | Request::Stack(..))
+            }));
+        }
+    }
+}
+
+#[test]
+fn an_app_active_before_it_comes_forward_neither_ends_nor_repeats_its_focus() {
+    let (tile, float) = (WindowId::new(1, 1), WindowId::new(2, 1));
+    for superseded in [false, true] {
+        let (mut apps, mut reactor, space) = tile_under_a_new_float(true);
+        let generation = hover_in_place(&mut apps, &mut reactor, tile);
+        // App 2 is still the front process.
+        reactor.handle_event(Event::WindowServerFocusChanged(tile, space, None));
+        reactor.handle_event(Event::ApplicationMainWindowChanged(1, Some(tile), Quiet::No));
+        reactor.handle_event(Event::ApplicationActivated(1, Quiet::No));
+        let pending = reactor.focus.pending().map(|intent| intent.window);
+        assert_eq!(pending, Some(tile));
+        assert!(focus_requests(&mut apps).is_empty());
+
+        let result = focus::FocusExecution::NativeOnly;
+        let target = if superseded {
+            let next = hover_in_place(&mut apps, &mut reactor, float);
+            let cancelled = focus::FocusExecution::Cancelled;
+            reactor.handle_event(Event::FocusExecuted(tile, generation, cancelled));
+            reactor.handle_event(Event::ApplicationDeactivated(1));
+            reactor.handle_event(Event::FocusExecuted(float, next, result));
+            reactor.handle_event(Event::WindowServerFocusChanged(float, space, None));
+            float
+        } else {
+            reactor.handle_event(Event::FocusExecuted(tile, generation, result));
+            come_forward(&mut reactor, space, tile);
+            tile
+        };
+        assert!(reactor.focus.pending().is_none(), "superseded: {superseded}");
+        assert_eq!(reactor.main_window(), Some(target));
+        assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(target));
+        assert!(focus_requests(&mut apps).is_empty(), "superseded: {superseded}");
+        assert!(reactor.refused_apps.is_empty() && reactor.kept_focus.is_none());
+        assert!(reactor.urgent_windows.is_empty());
+    }
+}
+
 #[test]
 fn hovering_a_tile_does_not_cover_a_focused_window_not_discovered_yet() {
     let (mut apps, mut reactor) = test_context();

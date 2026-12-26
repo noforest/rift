@@ -4,7 +4,7 @@ use std::ffi::{CStr, c_int};
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cgs::compositor::{G_CONNECTION, main_connection};
 use nix::libc::{RTLD_DEFAULT, dlsym};
@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use super::geometry::{CGRectDef, CGSizeDef};
 use crate::actor::app::WindowId;
+use crate::actor::reactor::focus::overlaps;
 #[cfg(test)]
 use crate::common::collections::{HashMap, HashSet};
 use crate::sys::app::pid_t;
@@ -1203,37 +1204,94 @@ pub(crate) fn make_key_window_while(
     make_key_window_with_psn(ProcessSerialNumber::for_pid(pid)?, wsid, authorized)
 }
 
-/// Give `wsid` the keyboard without asking its app to raise it. `main` is the main window of
-/// its app. As yabai's `window_manager_focus_window_without_raise`.
+/// Whether one of the windows in front, `above`, is of another app and hides part of `frame`.
+fn is_covered(pid: pid_t, frame: &CGRect, above: &[WindowServerInfo]) -> bool {
+    above
+        .iter()
+        .any(|other| other.pid != pid && other.layer == 0 && overlaps(&other.frame, frame))
+}
+
+/// Asks macOS: Rift may not know a window that has just opened.
+fn is_covered_by_another_app(pid: pid_t, wsid: WindowServerId) -> bool {
+    let above: Vec<_> = get_windows_raw::<CFDictionary<CFString, CFType>>(
+        CGWindowListOption::OptionOnScreenAboveWindow,
+        wsid.0,
+    )
+    .iter()
+    .filter_map(|entry| get_num(&entry, unsafe { objc2_core_graphics::kCGWindowNumber }))
+    .filter_map(|id| u32::try_from(id).ok())
+    .map(WindowServerId::new)
+    .collect();
+    get_window_frame(wsid).is_some_and(|frame| is_covered(pid, &frame, &get_windows(&above)))
+}
+
+/// Wait for an app told that it is active to act on it. False once `current` is.
+fn wait_until_key(is_key: impl Fn() -> bool, current: impl Fn() -> bool) -> bool {
+    let start = Instant::now();
+    while !is_key() && start.elapsed() < Duration::from_millis(150) {
+        if !current() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The app can still raise itself just after its window becomes key.
+    std::thread::sleep(Duration::from_millis(20));
+    current()
+}
+
+/// Give `wsid` the keyboard and leave the window order alone. `main` is the main window of its
+/// app, `is_key` whether the app is active with `wsid` focused.
+/// As yabai's `window_manager_focus_window_without_raise`, except under another app's window.
 pub(crate) fn make_key_window_in_place(
     pid: pid_t,
     wsid: WindowServerId,
     main: WindowServerId,
+    is_key: impl Fn() -> bool,
     authorized: impl Fn() -> bool,
 ) -> Result<(), CGError> {
     let psn = ProcessSerialNumber::for_pid(pid)?;
-    let is_front = || {
+    let front_process = || {
         let mut front = ProcessSerialNumber::default();
-        cg_ok(unsafe { _SLPSGetFrontProcess(&mut front) }).is_ok() && psn == front
+        cg_ok(unsafe { _SLPSGetFrontProcess(&mut front) }).ok().map(|()| front)
     };
-    // An app that is already active only changes its key window when it is activated again.
-    if is_front() && authorized() {
+    let is_front = || front_process() == Some(psn);
+    let set_active = |wsid: WindowServerId, active: bool| {
         let mut event = [0u8; 0x100];
         event[0x04] = 0xf8;
         event[0x08] = 0x0d;
-        event[0x8a] = 0x02;
-        event[0x3c..0x40].copy_from_slice(&main.0.to_le_bytes());
-        cg_ok(unsafe { SLPSPostEventRecordTo(&psn, event.as_ptr()) })?;
+        event[0x8a] = if active { 0x01 } else { 0x02 };
+        event[0x3c..0x40].copy_from_slice(&wsid.0.to_le_bytes());
+        cg_ok(unsafe { SLPSPostEventRecordTo(&psn, event.as_ptr()) })
+    };
+    let before = front_process();
+    // An app that is already active only changes its key window when it is activated again.
+    if before == Some(psn) && authorized() {
+        set_active(main, false)?;
         // Some apps mix up the two records without a pause. AutoRaise waits as long.
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(10));
         if !is_front() {
             // Another app came forward meanwhile: it keeps the keyboard.
             return Err(CGError::Failure);
         }
-        event[0x8a] = 0x01;
-        event[0x3c..0x40].copy_from_slice(&wsid.0.to_le_bytes());
         // Finish the pair even on supersession: the app would stay inactive.
-        cg_ok(unsafe { SLPSPostEventRecordTo(&psn, event.as_ptr()) })?;
+        set_active(wsid, true)?;
+    } else if authorized() && is_covered_by_another_app(pid, wsid) {
+        // Some apps raise their window when it becomes key. macOS keeps it below the windows of
+        // the front app, so let that happen before the app comes forward.
+        set_active(wsid, true)?;
+        let current = || authorized() && front_process() == before;
+        let result = post_click(&psn, wsid).and_then(|()| {
+            if wait_until_key(is_key, current) {
+                set_front(&psn, wsid)
+            } else {
+                Err(CGError::Failure)
+            }
+        });
+        if result.is_err() && !is_front() {
+            // The app must not stay active behind the front one.
+            set_active(wsid, false)?;
+        }
+        return result;
     }
     make_key_window_with_psn(psn, wsid, authorized)
 }
@@ -1243,9 +1301,24 @@ fn make_key_window_with_psn(
     wsid: WindowServerId,
     authorized: impl Fn() -> bool,
 ) -> Result<(), CGError> {
+    if authorized() {
+        set_front(&psn, wsid)?;
+    }
+    if authorized() {
+        post_click(&psn, wsid)?;
+    }
+    Ok(())
+}
+
+fn set_front(psn: &ProcessSerialNumber, wsid: WindowServerId) -> Result<(), CGError> {
     #[allow(non_upper_case_globals)]
     const kCPSUserGenerated: u32 = 0x200;
 
+    cg_ok(unsafe { _SLPSSetFrontProcessWithOptions(psn, wsid.0, kCPSUserGenerated) })
+}
+
+/// A mouse down and up: without them the app comes forward with no key window.
+fn post_click(psn: &ProcessSerialNumber, wsid: WindowServerId) -> Result<(), CGError> {
     let mut event1 = [0u8; 0x100];
     event1[0x04] = 0xf8;
     event1[0x08] = 0x01;
@@ -1257,17 +1330,10 @@ fn make_key_window_with_psn(
     event2[0x08] = 0x02;
 
     unsafe {
-        if authorized() {
-            cg_ok(_SLPSSetFrontProcessWithOptions(&psn, wsid.0, kCPSUserGenerated))?;
-        }
-        // A mouse down and up: without them the app comes forward with no key window.
-        if authorized() {
-            cg_ok(SLPSPostEventRecordTo(&psn, event1.as_ptr()))?;
-            // Once the first record is sent, finish the pair even on supersession.
-            cg_ok(SLPSPostEventRecordTo(&psn, event2.as_ptr()))?;
-        }
+        cg_ok(SLPSPostEventRecordTo(psn, event1.as_ptr()))?;
+        // Once the first record is sent, finish the pair even on supersession.
+        cg_ok(SLPSPostEventRecordTo(psn, event2.as_ptr()))
     }
-    Ok(())
 }
 
 pub fn allow_hide_mouse() -> Result<(), CGError> {
@@ -1335,6 +1401,47 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn only_a_window_of_another_app_covers() {
+        let frame = |x, width| CGRect::new(CGPoint::new(x, 0.), CGSize::new(width, 500.));
+        let target = frame(0., 500.);
+        for (pid, layer, other, expected) in [
+            (2, 0, frame(100., 100.), true),
+            (1, 0, frame(100., 100.), false),
+            (2, 3, frame(100., 100.), false),
+            (2, 0, frame(500., 500.), false),
+            // Moved off screen, one point left.
+            (2, 0, frame(499., 500.), false),
+        ] {
+            let mut window = super::get_windows(&[WindowServerId::new(9)]).remove(0);
+            (window.pid, window.layer, window.frame) = (pid, layer, other);
+            assert_eq!(
+                super::is_covered(1, &target, &[window]),
+                expected,
+                "{pid}, {layer}, {other:?}"
+            );
+        }
+        assert!(!super::is_covered(1, &target, &[]));
+    }
+
+    #[test]
+    fn an_app_comes_forward_once_its_window_is_key_unless_superseded() {
+        use std::cell::Cell;
+        let polls = Cell::new(0);
+        let key_after = |count| {
+            polls.set(0);
+            let polls = &polls;
+            move || polls.replace(polls.get() + 1) >= count
+        };
+        assert!(super::wait_until_key(key_after(3), || true));
+        assert_eq!(polls.get(), 4);
+        assert!(super::wait_until_key(|| false, || true), "an app that never answers");
+        assert!(!super::wait_until_key(key_after(9), || polls.get() < 3));
+        assert_eq!(polls.get(), 3);
+        // Superseded during the last pause.
+        assert!(!super::wait_until_key(|| true, || false));
     }
 
     #[test]
