@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use objc2_core_foundation::{CGPoint, CGRect};
 use tracing::{info, trace};
 
-use super::{Event, MenuState, Reactor};
+use super::{Changes, Event, LayoutEvent, MenuState, Reactor};
 use crate::actor::app::{Quiet, Request, WindowId};
 use crate::actor::window_notify;
 use crate::actor::wm_controller::WmEvent;
@@ -150,6 +150,8 @@ pub(super) struct FocusState {
     /// The floats, bottom to top, as they will be once the latest explicit focus lands.
     pub(super) restack: Vec<WindowId>,
     pub(super) self_raise_watch: Option<SelfRaiseWatch>,
+    /// The window whose covers are coming back. Until then hover would see it uncovered.
+    pub(super) recovering: Option<(WindowId, Instant)>,
     pub(super) input_at: Option<Instant>,
     /// Apps that order their window front once it is key, which macOS cannot prevent.
     /// By bundle id, to survive a relaunch.
@@ -358,8 +360,10 @@ impl Reactor {
     /// Whether focusing `window` in place would let its app put it above the windows covering it.
     pub(super) fn would_raise_itself(&self, window: WindowId, space: SpaceId) -> bool {
         let bundle_id = self.apps.get(&window.pid).and_then(|app| app.info.bundle_id.as_ref());
+        let recovering =
+            self.focus.recovering.is_some_and(|(w, until)| w == window && Instant::now() < until);
         bundle_id.is_some_and(|id| self.focus.self_raisers.contains(id))
-            && !self.covers(window, space).is_empty()
+            && (recovering || !self.covers(window, space).is_empty())
     }
 
     fn watch_self_raise(&mut self, window: WindowId, space: SpaceId, now: Instant) {
@@ -383,7 +387,11 @@ impl Reactor {
         }
     }
 
-    pub(super) fn learn_self_raise(&mut self, window: WindowServerId) {
+    pub(super) fn watches_self_raise(&self, window: WindowServerId) -> bool {
+        self.focus.self_raise_watch.as_ref().is_some_and(|watch| watch.window == window)
+    }
+
+    pub(super) fn learn_self_raise(&mut self, changes: &mut Changes, window: WindowServerId) {
         let raised = |watch: &mut SelfRaiseWatch| {
             // Not above a cover yet: the order can lag the event, so the watch stays.
             watch.window == window
@@ -400,7 +408,56 @@ impl Reactor {
                 "App raises its window on hover: not focusing it while covered"
             );
             self.focus.self_raisers.insert(watch.bundle_id);
+            if let Some(window) = self.windows.tracked_window_id(window) {
+                self.restore_covers(changes, window, watch.space, &watch.covers);
+            }
         }
+    }
+
+    /// Bring back `covers`, front to back, over `window`, whose app just raised it.
+    fn restore_covers(
+        &mut self,
+        changes: &mut Changes,
+        window: WindowId,
+        space: SpaceId,
+        covers: &[WindowServerId],
+    ) {
+        if !matches!(self.menu_state, MenuState::Closed)
+            || self.is_mission_control_active()
+            || self.is_in_drag()
+            || self.transient_blocks_mouse_focus()
+        {
+            return;
+        }
+        let engine = &self.layout_manager.layout_engine;
+        let floating = engine.is_window_floating(window);
+        let stacked: Vec<_> = self.stacked_windows(space).collect();
+        let order: Vec<_> = covers
+            .iter()
+            .rev()
+            .filter_map(|&id| self.windows.tracked_window_id(id))
+            // A tile does not belong over a float.
+            .filter(|&wid| stacked.contains(&wid) && (!floating || engine.is_window_floating(wid)))
+            .collect();
+        let Some(&front) = order.last() else { return };
+        // The pointer may have given focus to yet another window: let it keep it.
+        let focused = self.focus.pending().map(|intent| intent.window).or(self.main_window());
+        if focused != Some(window) && focused != Some(front) {
+            return;
+        }
+        let until = Instant::now() + FOCUS_LIFETIME;
+        self.focus.recovering = Some((window, until));
+        // The raise is a late effect of the hover, so the front cover needs one too, even if it
+        // already has focus.
+        self.focus.remember(window, until);
+        self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, front));
+        changes.focus_warp = None;
+        changes.focus = Some(FocusPlan {
+            raise_windows: order.chunk_by(|a, b| a.pid == b.pid).map(<[_]>::to_vec).collect(),
+            focus_window: Some((front, None)),
+            focus_quiet: Quiet::Yes,
+            ..Default::default()
+        });
     }
 
     /// The windows to raise, bottom to top, so that the floats end above a tile and in order.

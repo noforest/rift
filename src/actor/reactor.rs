@@ -1241,11 +1241,7 @@ impl Reactor {
                 self.release_parks(Instant::now());
                 return;
             }
-            Event::WindowServerReordered(wsid) => {
-                // An app that raises its window does not always unhide it too.
-                self.learn_self_raise(wsid);
-                return;
-            }
+            Event::WindowServerReordered(wsid) if !self.watches_self_raise(wsid) => return,
             Event::Query(req) => {
                 if matches!(
                     req,
@@ -1954,10 +1950,15 @@ impl Reactor {
                 self.reconcile_observed_focus(changes, raised_window);
                 return Ok(());
             }
+            Event::WindowServerReordered(wsid) => {
+                // An app that raises its window does not always unhide it too.
+                self.learn_self_raise(changes, wsid);
+                return Ok(());
+            }
             Event::WindowServerHidden(wsid) | Event::WindowServerUnhidden(wsid) => {
                 let visible = matches!(event, Event::WindowServerUnhidden(_));
                 if visible {
-                    self.learn_self_raise(wsid);
+                    self.learn_self_raise(changes, wsid);
                 }
                 // WindowServer hidden/unhidden means ordered out/in, not AX
                 // minimization or application hiding. Keep lifecycle suspension
