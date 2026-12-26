@@ -5951,6 +5951,13 @@ impl Reactor {
                 (
                     space,
                     window
+                        .or_else(|| {
+                            // Only the front window comes up without covering another.
+                            let mode = self.layout_manager.layout_engine.active_layout_mode_at(space);
+                            (mode == crate::common::config::LayoutMode::Floating)
+                                .then(|| self.stacked_windows(space).next())
+                                .flatten()
+                        })
                         .or_else(|| self.layout_manager.layout_engine.selected_window(space))
                         .or_else(|| self.floats(space).next()),
                     false,
@@ -6289,7 +6296,8 @@ impl Reactor {
             let workspaces = engine.workspaces();
             workspaces.last_focused_window(space, workspaces.active_workspace(space)?)
         });
-        if let Some(wid) = focused.filter(departs)
+        // A window that just opened can close before the layout hears of its focus.
+        if let Some(wid) = focused.filter(departs).or_else(|| self.main_window().filter(departs))
             && let Some(space) = self
                 .layout_manager
                 .layout_engine

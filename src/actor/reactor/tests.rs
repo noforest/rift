@@ -8628,6 +8628,25 @@ fn covers_come_back_for_good_when_an_app_raises_its_hovered_window() {
 }
 
 #[test]
+fn covers_come_back_below_the_float_that_was_above_them() {
+    let (tile, high, low) = (WindowId::new(1, 1), WindowId::new(2, 1), WindowId::new(3, 1));
+    let (mut apps, mut reactor) = tile_under_two_floats();
+    // The upper float only touches the lower one.
+    let right = reactor.windows.window(tile).unwrap().frame_monotonic.max().x;
+    reactor.windows.window_mut(high).unwrap().frame_monotonic.origin.x = right;
+    reactor.windows.window_mut(low).unwrap().frame_monotonic.size.width += right;
+    assert!(hover_focuses(&mut apps, &mut reactor, tile));
+
+    set_window_order(&reactor, &[tile, high, low]);
+    let id = reactor.test_window_server_id(tile);
+    reactor.handle_loop_event(Event::WindowServerReordered(id));
+    let (raised, focused, mode) = finish_stacking(&mut apps, &mut reactor);
+    window_server::set_space_window_list_for_connection_override(None);
+    assert_eq!((raised, focused), (vec![low, high], low));
+    assert!(matches!(mode, focus::FocusMode::NativeInPlace));
+}
+
+#[test]
 fn covers_stay_behind_when_bringing_them_back_would_take_focus_away() {
     let (tile, low) = (WindowId::new(1, 1), WindowId::new(3, 1));
     for case in ["moved on", "menu"] {

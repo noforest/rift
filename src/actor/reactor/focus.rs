@@ -129,11 +129,12 @@ struct Stacking {
     current: Vec<WindowId>,
 }
 
-/// A window the pointer focused in place, and the windows of other apps that covered it.
+/// A window the pointer focused in place, and the windows that covered it.
 pub(super) struct SelfRaiseWatch {
     window: WindowServerId,
+    pid: pid_t,
     space: SpaceId,
-    covers: Vec<WindowServerId>,
+    covers: Vec<(pid_t, WindowServerId)>,
     bundle_id: String,
     pub(super) deadline: Instant,
 }
@@ -149,8 +150,8 @@ pub(super) struct FocusState {
     superseded: VecDeque<(WindowId, Instant)>,
     /// The floats, bottom to top, as they will be once the latest explicit focus lands.
     pub(super) restack: Vec<WindowId>,
-    /// A tile opened, which macOS puts over the floats, and they are not back above it yet.
-    pub(super) tile_opened: bool,
+    /// New tiles and when Rift got them. macOS puts them over the floats, until those are raised.
+    pub(super) tiles_opened: Vec<(WindowId, Instant)>,
     pub(super) self_raise_watch: Option<SelfRaiseWatch>,
     /// The window whose covers are coming back. Until then hover would see it uncovered.
     pub(super) recovering: Option<(WindowId, Instant)>,
@@ -207,7 +208,10 @@ impl FocusState {
     /// The window about to take focus, and whether a native call already focused it in place.
     pub fn target(&self) -> Option<(WindowId, bool)> {
         let intent = self.latest.as_ref()?;
-        Some((intent.window, intent.in_place && intent.execution.is_some()))
+        Some((
+            intent.window,
+            intent.in_place && matches!(intent.execution, Some(FocusExecution::NativeOnly)),
+        ))
     }
 
     pub fn pending(&self) -> Option<&FocusIntent> { self.latest.as_ref() }
@@ -255,7 +259,7 @@ impl Reactor {
             self.focus.self_raise_watch = None;
         }
         if let Some((window, warp)) = plan.focus_window {
-            self.focus.tile_opened = false;
+            self.focus.tiles_opened.clear();
             // A window focused in place has focus but may be covered.
             let behind = self.main_window_tracker.in_place;
             let mut force_raise = behind.is_some_and(|(focused, _)| focused == window)
@@ -263,7 +267,7 @@ impl Reactor {
                     .raise_windows
                     .iter()
                     .any(|batch| batch.contains(&window) && batch.len() > 1);
-            for batch in &mut plan.raise_windows {
+            for batch in plan.raise_windows.iter_mut().filter(|_| !plan.in_place) {
                 let contained = batch.contains(&window);
                 batch.retain(|wid| *wid != window);
                 // Raise the focused window last in its own batch, so no sibling is
@@ -293,12 +297,14 @@ impl Reactor {
                 force_raise = true;
                 in_place |= !self.layout_manager.layout_engine.is_window_floating(window);
             }
-            // A float can have focus behind another window, as after a hover.
+            let native_first = space.is_some()
+                && self.workspace_switch_manager.active_workspace_switch == space
+                && self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
+                && self.window_notify_tx.is_some();
+            // A window can have focus behind another one, as after a hover.
             force_raise |= !in_place
-                && self.layout_manager.layout_engine.is_window_floating(window)
-                && space.is_some_and(|space| {
-                    self.stacked_windows(space).next().is_some_and(|front| front != window)
-                });
+                && !native_first
+                && space.is_some_and(|space| self.is_behind_another(window, space));
             self.focus.latest = Some(FocusIntent {
                 window,
                 pointer: plan.pointer,
@@ -312,10 +318,7 @@ impl Reactor {
                 space,
                 corrected: false,
                 force_raise,
-                native_first: space.is_some()
-                    && self.workspace_switch_manager.active_workspace_switch == space
-                    && self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
-                    && self.window_notify_tx.is_some(),
+                native_first,
                 in_place,
                 warp,
                 overview: overview.map(|(_, stamp)| stamp),
@@ -340,9 +343,9 @@ impl Reactor {
         }
     }
 
-    /// The windows of other apps over part of `window`. Asks macOS for them, as Rift may not
+    /// The windows over part of `window`, with their app. Asks macOS for them, as Rift may not
     /// know a window that just opened.
-    fn covers(&self, window: WindowId, space: SpaceId) -> Vec<WindowServerId> {
+    fn covers(&self, window: WindowId, space: SpaceId) -> Vec<(pid_t, WindowServerId)> {
         let Some(target) = self.windows.window(window) else { return Vec::new() };
         let mut above = window_server::space_window_list_for_connection(&[space.get()], 0, false);
         let index =
@@ -351,22 +354,21 @@ impl Reactor {
         let above: Vec<_> = above.into_iter().map(WindowServerId::new).collect();
         window_server::get_windows(&above)
             .into_iter()
-            .filter(|info| {
+            .filter_map(|info| {
                 let known = self.windows.tracked_window_id(info.id);
                 // Parked windows can keep a few points on the screen.
                 if known.is_some_and(|wid| self.window_in_non_active_workspace(space, wid)) {
-                    return false;
+                    return None;
                 }
                 let known = known.and_then(|wid| Some((wid.pid, self.windows.window(wid)?)));
                 let (pid, frame) =
                     known.map_or((info.pid, info.frame), |(pid, w)| (pid, w.frame_monotonic));
-                info.layer == 0
+                (info.layer == 0
                     && !info.attributes.ignores_events()
-                    && pid != window.pid
                     && pid != std::process::id() as pid_t
-                    && overlaps(&frame, &target.frame_monotonic)
+                    && overlaps(&frame, &target.frame_monotonic))
+                .then_some((pid, info.id))
             })
-            .map(|info| info.id)
             .collect()
     }
 
@@ -376,7 +378,8 @@ impl Reactor {
         let recovering =
             self.focus.recovering.is_some_and(|(w, until)| w == window && Instant::now() < until);
         bundle_id.is_some_and(|id| self.focus.self_raisers.contains(id))
-            && (recovering || !self.covers(window, space).is_empty())
+            && (recovering
+                || self.covers(window, space).iter().any(|&(pid, _)| pid != window.pid))
     }
 
     fn watch_self_raise(&mut self, window: WindowId, space: SpaceId, now: Instant) {
@@ -388,9 +391,10 @@ impl Reactor {
         {
             let covers = self.covers(window, space);
             // The app hovered before can still raise its window: keep its watch.
-            if !covers.is_empty() {
+            if covers.iter().any(|&(pid, _)| pid != window.pid) {
                 self.focus.self_raise_watch = Some(SelfRaiseWatch {
                     window: id,
+                    pid: window.pid,
                     space,
                     covers,
                     bundle_id,
@@ -413,7 +417,7 @@ impl Reactor {
                     .into_iter()
                     .map(WindowServerId::new)
                     .skip_while(|&id| id != window)
-                    .any(|id| watch.covers.contains(&id))
+                    .any(|id| watch.covers.iter().any(|&(pid, c)| c == id && pid != watch.pid))
         };
         if let Some(watch) = self.focus.self_raise_watch.take_if(raised) {
             info!(
@@ -427,13 +431,14 @@ impl Reactor {
         }
     }
 
-    /// Bring back `covers`, front to back, over `window`, whose app just raised it.
+    /// Bring back `covers`, front to back, over `window`, whose app just raised it, along with
+    /// the windows that were above them.
     fn restore_covers(
         &mut self,
         changes: &mut Changes,
         window: WindowId,
         space: SpaceId,
-        covers: &[WindowServerId],
+        covers: &[(pid_t, WindowServerId)],
     ) {
         if !matches!(self.menu_state, MenuState::Closed)
             || self.is_mission_control_active()
@@ -444,15 +449,16 @@ impl Reactor {
         }
         let engine = &self.layout_manager.layout_engine;
         let floating = engine.is_window_floating(window);
-        let stacked: Vec<_> = self.stacked_windows(space).collect();
-        let order: Vec<_> = covers
-            .iter()
-            .rev()
-            .filter_map(|&id| self.windows.tracked_window_id(id))
+        let covers: Vec<_> =
+            covers.iter().filter_map(|&(_, id)| self.windows.tracked_window_id(id)).collect();
+        let mut order: Vec<_> = self
+            .stacked_windows(space)
             // A tile does not belong over a float.
-            .filter(|&wid| stacked.contains(&wid) && (!floating || engine.is_window_floating(wid)))
+            .filter(|&wid| wid != window && (!floating || engine.is_window_floating(wid)))
             .collect();
-        let Some(&front) = order.last() else { return };
+        let Some(front) = order.iter().copied().find(|wid| covers.contains(wid)) else { return };
+        order.truncate(order.iter().rposition(|wid| covers.contains(wid)).unwrap() + 1);
+        order.reverse();
         // The pointer may have given focus to yet another window: let it keep it.
         let focused = self.focus.pending().map(|intent| intent.window).or(self.main_window());
         if focused != Some(window) && focused != Some(front) {
@@ -469,6 +475,7 @@ impl Reactor {
             raise_windows: order.chunk_by(|a, b| a.pid == b.pid).map(<[_]>::to_vec).collect(),
             focus_window: Some((front, None)),
             focus_quiet: Quiet::Yes,
+            in_place: order.last() != Some(&front),
             ..Default::default()
         });
     }
@@ -594,12 +601,14 @@ impl Reactor {
 
     /// Bring the floats back above a new tile, in their order, once macOS has focused it.
     pub(super) fn raise_floats_over_opened_tile(&mut self) {
-        let Some(tile) = self.main_window().filter(|_| self.focus.tile_opened) else { return };
+        let Some(tile) = self.main_window() else { return };
+        let mut opened = self.focus.tiles_opened.iter();
+        if !opened.any(|&(wid, at)| wid == tile && at.elapsed() < super::REPLACEMENT_HOLD) {
+            return;
+        }
         let Some(space) = self.assigned_space_for_window_id(tile) else { return };
         let engine = &self.layout_manager.layout_engine;
-        let opened = self.windows.opened_at(tile);
-        if opened.is_none_or(|at| at.elapsed() >= super::REPLACEMENT_HOLD)
-            || engine.is_window_floating(tile)
+        if engine.is_window_floating(tile)
             || engine.focused_window() != Some(tile)
             || self.blocks_stacking(space)
             || !self
@@ -609,7 +618,7 @@ impl Reactor {
         {
             return;
         }
-        self.focus.tile_opened = false;
+        self.focus.tiles_opened.clear();
         let mut order: Vec<_> = self.floats(space).collect();
         order.reverse();
         self.focus.restack = order.clone();
@@ -718,7 +727,7 @@ impl Reactor {
         self.cancel_focus();
         self.focus.superseded.clear();
         self.focus.restack.clear();
-        self.focus.tile_opened = false;
+        self.focus.tiles_opened.clear();
         self.focus.missed_hover = false;
         self.expect_input_raise();
     }

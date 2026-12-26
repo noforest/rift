@@ -3543,16 +3543,10 @@ impl LayoutEngine {
 
                 let is_active_workspace =
                     self.workspaces.active_workspace(space) == Some(workspace_id);
-                let raise_windows = if is_active_workspace {
-                    self.workspaces.windows_in_active_workspace(window_store, space)
-                } else {
-                    Vec::new()
-                };
 
                 EventResponse {
                     changed: true,
                     layout_space: Some(space),
-                    raise_windows,
                     focus_window: if is_active_workspace {
                         self.focused_window
                     } else {

@@ -65,6 +65,10 @@ impl Reactor {
             _ => command_space,
         };
         let workspace_layout = matches!(cmd, LayoutCommand::SetWorkspaceLayout { .. });
+        let to_floating_layout = matches!(
+            cmd,
+            LayoutCommand::SetWorkspaceLayout { mode: LayoutMode::Floating, .. }
+        );
         let workspace_create = matches!(cmd, LayoutCommand::CreateWorkspace);
         info!(?cmd);
         let moves_workspace_membership = matches!(cmd, LayoutCommand::MoveWindowToWorkspace { .. });
@@ -279,6 +283,10 @@ impl Reactor {
             self.refocus_state = RefocusState::Pending(space, next_float.flatten());
         }
         self.reconcile_layout_response(changes, response, fallback);
+        if to_floating_layout && let Some(plan) = &mut changes.focus {
+            // Its windows overlap: only the user reorders them.
+            plan.in_place = true;
+        }
         if is_move_node {
             changes.post_arrange_mouse_warp = post_arrange_mouse_warp;
             self.follow_focused_window_to_its_display(changes, command_space);

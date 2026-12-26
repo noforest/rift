@@ -15,8 +15,8 @@ pub(crate) struct MainWindowTracker {
     native_space: Option<SpaceId>,
     sampled_at: Option<Instant>,
     /// The window last focused without a raise, and the front window of its app, which
-    /// WindowServer reports as focused instead.
-    pub(super) in_place: Option<(WindowId, WindowId)>,
+    /// WindowServer reports as focused instead. `None` once it closed: the next one is in front.
+    pub(super) in_place: Option<(WindowId, Option<WindowId>)>,
 }
 
 struct AppState {
@@ -121,18 +121,38 @@ impl MainWindowTracker {
             | Event::FocusVerified(_, _, Some(window), _) => {
                 match target {
                     Some((target, true)) if target.pid == window.pid => {
-                        self.in_place = Some((target, *window));
+                        self.in_place = Some((target, Some(*window)));
                     }
                     Some((target, false)) if target == *window => self.in_place = None,
                     _ => {}
                 }
                 // Any other window came to the front by itself.
-                self.in_place = self.in_place.filter(|(_, front)| front == window);
-                if let Some((focused, _)) = self.in_place {
-                    *window = focused;
+                self.in_place = self.in_place.filter(|(focused, front)| {
+                    front.map_or(focused.pid == window.pid, |front| front == *window)
+                });
+                if let Some((focused, front)) = &mut self.in_place {
+                    *front = Some(*window);
+                    *window = *focused;
+                }
+            }
+            &mut Event::ApplicationActivated(pid, _) => {
+                // Its app knows which window has focus, behind the one WindowServer reports.
+                if target.is_none()
+                    && self.global_frontmost == Some(pid)
+                    && let Some(front) = self.window_server_focus.filter(|front| front.pid == pid)
+                    && let Some(main) = self.app_main_window(pid).filter(|&main| main != front)
+                {
+                    self.in_place = Some((main, Some(front)));
+                    self.window_server_focus = Some(main);
                 }
             }
             &mut Event::ApplicationMainWindowChanged(pid, Some(main), _) => {
+                if let Some((target, false)) = target
+                    && self.in_place == Some((target, Some(main)))
+                {
+                    // A click can have given focus to the front window: have the next sample tell.
+                    self.in_place = None;
+                }
                 if target.is_none()
                     && let Some(space) = self.native_space
                     && let Some((focused, front)) = self.in_place
@@ -151,7 +171,10 @@ impl MainWindowTracker {
     }
 
     pub(super) fn replace_window(&mut self, wid: WindowId, replacement: Option<WindowId>) {
-        self.in_place = self.in_place.filter(|&(focused, front)| wid != focused && wid != front);
+        self.in_place = self
+            .in_place
+            .filter(|&(focused, _)| wid != focused)
+            .map(|(focused, front)| (focused, front.filter(|&front| wid != front)));
         if self.window_server_focus == Some(wid) {
             self.window_server_focus = None;
         }
@@ -260,6 +283,24 @@ mod tests {
 
         tracker.replace_window(server_window, None);
         assert_eq!(tracker.main_window(), Some(ax_window));
+    }
+
+    #[test]
+    fn a_resolved_activation_tells_which_window_has_focus_behind_the_front_one() {
+        let (front, behind) = (WindowId::new(7, 1), WindowId::new(7, 2));
+        let mut tracker = MainWindowTracker::default();
+        tracker.global_frontmost = Some(7);
+        tracker.apps.insert(7, AppState {
+            is_frontmost: true,
+            frontmost_is_quiet: Quiet::No,
+            main_window: Some(behind),
+        });
+        let sample = Event::WindowServerFocusChanged(front, SpaceId::new(1), None);
+        let _ = tracker.handle_event(&sample);
+        assert_eq!(tracker.main_window(), Some(front));
+
+        tracker.resolve_in_place(&mut Event::ApplicationActivated(7, Quiet::No), None);
+        assert_eq!(tracker.main_window(), Some(behind));
     }
 
     #[test]

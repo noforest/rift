@@ -471,7 +471,7 @@ impl Reactor {
             && let Some(space) = self.assigned_space_for_window_id(window)
             && !self.window_in_non_active_workspace(space, window)
         {
-            self.focus.tile_opened = true;
+            self.focus.tiles_opened.push((window, Instant::now()));
         }
         // The app came forward to open this window, not for its hidden one, and the user has not
         // moved on since.

@@ -462,6 +462,7 @@ impl Sim {
         // The window that must end with the focus, unless any on the workspace will do.
         let mut target = None;
         let mut refused = false;
+        let mut covers = Vec::new();
         match step.action {
             Hover(n) | Click(n) => {
                 let Some(window) = pick(n).filter(|&w| self.reachable(w)) else { return Ok(()) };
@@ -475,6 +476,7 @@ impl Sim {
                     && self.reactor.focus.pending().is_some_and(|intent| !intent.pointer)
                     && under == Some(WindowServerId::new(window.idx.get()));
                 target = if refused { key } else { Some(window).filter(|_| !resting) };
+                covers = self.above(window);
                 self.hover(window);
                 if matches!(step.action, Click(_)) {
                     self.reactor.handle_loop_event(Event::FocusInput);
@@ -517,8 +519,9 @@ impl Sim {
                 });
             }
             Layout(mode) => {
+                let coming = self.reactor.focus.pending().map(|intent| intent.window);
                 self.command(LayoutCommand::SetWorkspaceLayout { workspace: None, mode });
-                target = key.filter(|key| before.contains(key));
+                target = coming.or(key).filter(|key| before.contains(key));
             }
             Open(floating, app) => target = Some(self.open(floating, app)),
             Close(n) => {
@@ -540,6 +543,13 @@ impl Sim {
         // Either of two actions that close can win, but Rift must agree with macOS.
         if race {
             target = None;
+        }
+        // An app raised its window on its first covered hover. Rift only learns it then: it puts
+        // the covers back, and the front one gets the focus as on later hovers.
+        if let (Hover(_), Some(window)) = (step.action, self.raised) {
+            target = covers.iter().copied().find(|&w| !self.floats(window) || self.floats(w));
+            // What covers it is still changing if the previous action has yet to land.
+            target = target.or(Some(window)).filter(|_| settled);
         }
         let checked = self.check(step.action, &before, target, settled);
         if let (Err(error), Hover(_), Some(window), false) =
@@ -609,12 +619,14 @@ impl Sim {
                 ));
             }
         }
-        // An app that raises itself gets one such raise from a hover, and macOS allows no
-        // better after the rest.
-        if self.raised.is_some() {
+        // macOS allows no better when an app raises itself after the rest.
+        if self.raised.is_some() && !(settled && matches!(action, Hover(_))) {
             return Ok(());
         }
+        let floating_layout = engine.active_layout_mode_at(space) == LayoutMode::Floating;
         let chosen = match action {
+            // Every window floats there already: the command does nothing.
+            ToggleFloat if floating_layout => None,
             Click(_) | Next | Prev | ToggleFloat | Open(..) => target,
             _ => None,
         };
@@ -648,10 +660,15 @@ impl Sim {
             _ if !settled => return Ok(()),
             _ => before,
         };
+        // A new tile puts the floats back above every tile, even one clicked over them.
+        let new_tile = matches!(action, Open(..) | ToggleFloat)
+            && target.is_some_and(|target| !self.floats(target));
         let place = |window| expected.iter().position(|&w| w == window && chosen != Some(w));
         for &window in &shown {
             for front in self.above(window) {
-                if place(front).zip(place(window)).is_some_and(|(front, back)| front > back) {
+                if place(front).zip(place(window)).is_some_and(|(front, back)| front > back)
+                    && !(new_tile && self.floats(front) && !self.floats(window))
+                {
                     let rule = if rule == "R1" { "R2" } else { rule };
                     return Err(format!("{rule} order changed: {front:?} came over {window:?}"));
                 }
@@ -810,6 +827,108 @@ fn a_window_opening_right_after_a_command_keeps_focus() {
             (Open(true, app), false),
         ]);
     }
+}
+
+#[test]
+fn a_new_layout_only_brings_up_what_it_must() {
+    let floats = [Open(true, 0), Open(false, 0), Open(false, 0), Open(true, 1)];
+    let layouts = [Hover(2), Layout(LayoutMode::Floating), Layout(LayoutMode::MasterStack)];
+    play(1, &[&floats[..], &layouts].concat());
+
+    // A stack shows its focused tile, which a hover left behind the other, below the floats.
+    let mut sim = play(1, &[Open(false, 0), Open(false, 0), Open(true, 0), Hover(2)]);
+    let [float, front, behind] = sim.shown()[..] else { panic!() };
+    sim.reorder();
+    sim.command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::Stack,
+    });
+    sim.settle().unwrap();
+    window_server::set_space_window_list_for_connection_override(None);
+    assert_eq!((sim.shown(), sim.key), (vec![float, behind, front], Some(behind)));
+}
+
+#[test]
+fn focus_and_order_survive_what_the_random_sequences_found() {
+    let floating = Layout(LayoutMode::Floating);
+    let cases: [&[(Action, bool)]; 5] = [
+        // A float of the hovered app covers its tile, besides one of another app.
+        &[
+            (Open(true, 0), false),
+            (Open(false, 0), false),
+            (Open(true, 1), false),
+            (Hover(2), false),
+        ],
+        // Only the front window can take over without covering another one.
+        &[
+            (Open(false, 0), false),
+            (Open(false, 0), false),
+            (floating, false),
+            (Open(true, 0), false),
+            (Move(2), false),
+        ],
+        // The front window of the app closes, not the one behind it that has focus.
+        &[
+            (Open(false, 0), false),
+            (Open(false, 1), false),
+            (Open(true, 1), false),
+            (Hover(2), false),
+            (Close(0), false),
+        ],
+        // A window opens while the layout changes.
+        &[(Open(false, 0), false), (Open(true, 1), true), (floating, false)],
+        // A click on the front window, then a command from the one behind it.
+        &[
+            (Open(true, 0), false),
+            (Open(false, 1), false),
+            (Open(false, 1), false),
+            (Click(0), true),
+            (Next, false),
+        ],
+    ];
+    let mut failures = Vec::new();
+    for actions in cases {
+        for salt in 1..30 {
+            let steps: Vec<_> =
+                actions.iter().map(|&(action, late)| Step { action, late, salt }).collect();
+            if let (Some((step, error)), _) = run(&steps) {
+                failures.push(format!("{actions:?}, salt {salt}, step {step}: {error}"));
+            }
+        }
+    }
+    window_server::set_space_window_list_for_connection_override(None);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_window_that_closes_as_it_opens_gives_focus_back() {
+    let mut sim = play(1, &[Open(false, 0)]);
+    let first = sim.key;
+    let opened = sim.open(false, 0);
+    sim.settle().unwrap();
+    // Its focus never reaches the layout.
+    let kept = LayoutEvent::WindowFocused(SpaceId::new(1), first.unwrap());
+    sim.reactor.handle_test_layout_event(kept);
+    sim.close(opened);
+    sim.settle().unwrap();
+    window_server::set_space_window_list_for_connection_override(None);
+    assert_eq!((sim.key, sim.reactor.main_window()), (first, first));
+}
+
+#[test]
+fn a_tile_whose_app_reports_it_late_opens_below_the_floats() {
+    let mut sim = play(1, &[Open(true, 0)]);
+    let float = sim.shown()[0];
+    let tile = sim.open(false, 0);
+    let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+    let launch = sim.events.iter().position(|event| event.0 == tile.pid).unwrap();
+    let launch = sim.events.remove(launch).1;
+    sim.reactor.handle_loop_event(launch);
+    // It opened long before that.
+    sim.reactor.windows.note_opened(tile, long_ago);
+    sim.settle().unwrap();
+    window_server::set_space_window_list_for_connection_override(None);
+    assert_eq!((sim.shown(), sim.key), (vec![float, tile], Some(tile)));
 }
 
 #[test]
