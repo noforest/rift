@@ -17,12 +17,13 @@ impl Reactor {
     /// Native tabs have distinct WindowServer IDs but occupy the same frame.
     /// Require AX tab evidence and one outgoing predecessor; same PID alone
     /// would incorrectly combine independent windows or separate tab groups.
+    /// The group may be on a hidden workspace: a file opened elsewhere joins it there.
     pub(super) fn replace_native_tab(&mut self, incoming: WindowId, info: &mut WindowInfo) {
         let Some(incoming_wsid) = info.sys_id else { return };
         if !info.is_standard || info.is_minimized {
             return;
         }
-        if self.layout_manager.layout_engine.space_with_window(incoming).is_some() {
+        if self.assigned_space_for_window_id(incoming).is_some() {
             return;
         }
         let native_frame = std::cell::OnceCell::<Option<CGRect>>::new();
@@ -33,12 +34,16 @@ impl Reactor {
             .filter_map(|old| {
                 let window = self.windows.window(old)?;
                 let wsid = window.info.sys_id?;
-                let space = self.layout_manager.layout_engine.space_with_window(old)?;
+                let space = self.assigned_space_for_window_id(old)?;
                 if Some(wsid) == info.sys_id
                     || !self.is_space_active(space)
-                    || self.window_in_non_active_workspace(space, old)
+                    // Minimized: ordered out too, but not by a tab.
+                    || window.info.is_minimized
                     || !(info.has_native_tabs || window.info.has_native_tabs)
                     || !(same_tab_frame(window.frame_monotonic, info.frame)
+                        // macOS can clamp the frame of a window parked on a hidden workspace.
+                        || window_server::get_window_frame(wsid)
+                            .is_some_and(|frame| same_tab_frame(frame, info.frame))
                         || native_frame
                             .get_or_init(|| {
                                 #[cfg(not(test))]

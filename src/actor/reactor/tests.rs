@@ -11962,6 +11962,56 @@ fn native_tab_replacement_remains_eligible_for_workspace_navigation() {
     );
 }
 
+/// A PDF opened from a terminal on workspace 2 becomes a tab of the reader on workspace 4.
+#[test]
+fn native_tab_opened_or_selected_on_a_hidden_workspace_keeps_its_groups_slot() {
+    let (mut apps, mut reactor) = test_context_with_workspace_count(2);
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let first = WindowId::new(1, 1);
+    let second = WindowId::new(1, 2);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    let workspace = reactor.test_workspace(space, 0);
+    let before = test_layout(&mut reactor, space, screen);
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+    apps.simulate_until_quiet(&mut reactor);
+
+    // Opened, then the first one selected again.
+    for (old, new, invalidated) in [(first, second, false), (second, first, true)] {
+        let mut info = reactor.windows.window(old).unwrap().info.clone();
+        let old_wsid = info.sys_id.unwrap();
+        // The group is parked: macOS may have clamped the frame Rift asked for.
+        info.frame = reactor.windows.window(old).unwrap().frame_monotonic;
+        info.frame.origin.x -= 5.0;
+        info.sys_id = Some(WindowServerId::new(20_000 + new.idx.get()));
+        info.has_native_tabs = true;
+        window_server::set_window_frame_override(old_wsid, Some(info.frame));
+        window_server::set_window_ordered_in_override(old_wsid, Some(false));
+        if invalidated {
+            reactor.handle_event(Event::WindowInvalidated(
+                old,
+                WindowInvalidationSource::AxDestroyedNotification,
+            ));
+        }
+        reactor.handle_event(Event::WindowCreated(new, info, None, None));
+        apps.simulate_until_quiet(&mut reactor);
+        window_server::set_window_ordered_in_override(old_wsid, None);
+        window_server::set_window_frame_override(old_wsid, None);
+
+        assert_eq!(reactor.test_workspace_for_window(space, new), Some(workspace));
+        assert_eq!(reactor.windows.workspace_windows(workspace), vec![new]);
+        assert!(!reactor.windows.contains_window(old));
+    }
+
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(
+        test_layout(&mut reactor, space, screen),
+        before,
+        "the group must fill the place of one window"
+    );
+}
+
 #[test]
 fn native_tab_switches_in_two_groups_preserve_each_groups_slot() {
     let (_apps, mut reactor, screen, space, first, second) = native_tab_layout_fixture();
@@ -12062,13 +12112,17 @@ fn native_tab_floating_transitions_preserve_position_and_floating_state() {
 
 #[test]
 fn native_tab_matching_does_not_merge_independent_windows() {
-    for (tabbed, outgoing_hidden, same_frame) in [
-        (false, true, true),
-        (true, false, true),
-        (true, true, false),
+    for (tabbed, outgoing_hidden, same_frame, minimized) in [
+        (false, true, true, false),
+        (true, false, true, false),
+        (true, true, false, false),
+        (true, true, true, true),
     ] {
         let (_apps, mut reactor, screen, space, old, separate) = native_tab_layout_fixture();
         reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, separate));
+        if minimized {
+            reactor.handle_event(Event::WindowMinimized(old));
+        }
         let before = test_layout(&mut reactor, space, screen);
         let new = WindowId::new(2, 3);
         let mut info = reactor.windows.window(old).unwrap().info.clone();
@@ -12076,6 +12130,7 @@ fn native_tab_matching_does_not_merge_independent_windows() {
         info.sys_id = Some(WindowServerId::new(20_003));
         info.frame = reactor.windows.window(old).unwrap().frame_monotonic;
         info.has_native_tabs = tabbed;
+        info.is_minimized = false;
         if !same_frame {
             info.frame.origin.x += 40.0;
         }
