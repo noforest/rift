@@ -89,11 +89,8 @@ const MOUSE_FOCUS_LAUNCH_HOLD: Duration = Duration::from_secs(5);
 /// cold launch took to show one. It must end, as clicking the desktop never shows any.
 const MOUSE_FOCUS_WINDOW_HOLD: Duration = Duration::from_secs(2);
 
-/// How long an app refused the keyboard may take to show its window, or the user to insist.
+/// How long an app refused the keyboard may take to show its window.
 const REFUSAL_HOLD: Duration = Duration::from_secs(3);
-
-/// An app can activate itself again while it opens its window; the user insists later than that.
-const REFUSAL_REPEAT_DELAY: Duration = Duration::from_secs(1);
 
 pub use query::ReactorQueryHandle;
 
@@ -1723,6 +1720,17 @@ impl Reactor {
                 if !self.is_login_window_pid(pid) {
                     if let Some(app) = self.apps.get(&pid) {
                         let _ = app.handle.send(Request::ApplicationGloballyActivated(pid));
+                        // A busy app answers late and would hold the keyboard until then. Its
+                        // answer settles what is unclear now: new or minimized windows.
+                        if self.focus.pending().is_none()
+                            && !self.windows.has_pending_window_for_pid(pid)
+                            && !self.windows.window_ids_for_pid(pid).any(|wid| {
+                                self.windows.window(wid).is_some_and(|w| w.info.is_minimized)
+                            })
+                        {
+                            let info = app.info.clone();
+                            self.refuse_activation_before_window(changes, pid, info);
+                        }
                     } else if let Some(app) = NSRunningApplication::with_process_id(pid) {
                         // A launching app can show its window before Rift attaches to it.
                         self.refuse_activation_before_window(changes, pid, AppInfo::from(&*app));
@@ -5495,13 +5503,7 @@ impl Reactor {
         pid: pid_t,
         info: AppInfo,
     ) {
-        let refused_for =
-            self.refused_apps.get(&pid).map(Instant::elapsed).filter(|&age| age < REFUSAL_HOLD);
-        // Before Rift attaches to an app, its own activations look like the user's.
-        let insists = self.apps.contains_key(&pid)
-            && refused_for.is_some_and(|age| age >= REFUSAL_REPEAT_DELAY);
-        if insists
-            || self.config.settings.auto_switch_workspace_on_activation
+        if self.config.settings.auto_switch_workspace_on_activation
             || !self.accepts_activation_request(pid, info.bundle_id.as_ref())
             // The user opened a menu bar panel or a popover.
             || self.transient_focus.windows.values().any(|t| t.pid == pid && t.native && t.visible)
@@ -5514,11 +5516,14 @@ impl Reactor {
         else {
             return;
         };
+        let main = self.main_window_tracker.app_main_window(pid);
         let mut hidden = None;
         for window in self.windows.window_ids_for_pid(pid) {
             match self.assigned_space_for_window_id(window) {
                 Some(space) if self.window_in_non_active_workspace(space, window) => {
-                    hidden = Some(window);
+                    if hidden.is_none() || main == Some(window) {
+                        hidden = Some(window);
+                    }
                 }
                 None if self.is_ordered_out(window) => {}
                 _ => return,
@@ -5538,7 +5543,9 @@ impl Reactor {
         debug!(pid, "Refusing the activation of an app bound for a hidden workspace");
         if let Some(window) = hidden {
             self.mark_urgent(changes, window);
-        } else if refused_for.is_none() {
+            let focused = self.layout_manager.layout_engine.focused_window();
+            self.kept_focus = Some((pid, focused, Instant::now()));
+        } else {
             self.refused_apps.insert(pid, Instant::now());
         }
     }
