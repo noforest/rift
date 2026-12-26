@@ -11801,6 +11801,65 @@ fn closing_a_tile_focuses_the_one_that_takes_its_place_when_macos_picks_a_hidden
 }
 
 #[test]
+fn closing_a_float_leaves_the_next_focus_to_its_close_when_macos_picks_a_hidden_app() {
+    use crate::common::config::{AppWorkspaceRule, VirtualWorkspaceSettings};
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let (previous, closed, hidden) =
+        (WindowId::new(2, 1), WindowId::new(4, 1), WindowId::new(5, 1));
+    // The last used tile, or the neighbor in the floating layout, as for any other close.
+    for (mode, expected) in [
+        (LayoutMode::MasterStack, previous),
+        (LayoutMode::Floating, WindowId::new(3, 1)),
+    ] {
+        let mut apps = Apps::new();
+        let mut reactor = test_reactor_with_workspace_settings(&VirtualWorkspaceSettings {
+            app_rules: vec![AppWorkspaceRule {
+                app_id: Some("com.testapp5".into()),
+                workspace: Some(WorkspaceSelector::Index(1)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        for pid in 1..=5 {
+            let id = WindowServerId::new(pid as u32 * 10_000 + 1);
+            let info = make_window_info(screen, Some(id), "Window", None);
+            apps.make_app_and_settle_on_screen(&mut reactor, screen, space, pid, vec![info]);
+            window_server::set_window_ordered_in_override(id, Some(true));
+        }
+        reactor.config.settings.auto_switch_workspace_on_activation = false;
+        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+            workspace: None,
+            mode,
+        });
+        if mode != LayoutMode::Floating {
+            reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, closed));
+            reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+        }
+        apps.simulate_until_quiet(&mut reactor);
+        for window in [previous, closed] {
+            come_forward(&mut reactor, space, window);
+            apps.simulate_until_quiet(&mut reactor);
+            reactor.handle_event(Event::FocusInput);
+        }
+
+        let wsid = reactor.test_window_server_id(closed);
+        window_server::set_window_ordered_in_override(wsid, Some(false));
+        reactor.handle_event(Event::ApplicationGloballyActivated(hidden.pid));
+        reactor.handle_event(Event::WindowClosed(wsid));
+
+        let pending = reactor.focus.pending().map(|intent| intent.window);
+        assert_eq!(pending, Some(expected), "{mode:?}");
+        let engine = &reactor.layout_manager.layout_engine;
+        assert_eq!(engine.focused_window(), Some(expected), "{mode:?}");
+        for pid in 1..=5 {
+            let id = WindowServerId::new(pid * 10_000 + 1);
+            window_server::set_window_ordered_in_override(id, None);
+        }
+    }
+}
+
+#[test]
 fn window_replacing_the_one_that_opened_it_keeps_focus() {
     let space = SpaceId::new(1);
     let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));

@@ -1724,8 +1724,11 @@ impl Reactor {
                     if let Some(app) = self.apps.get(&pid) {
                         let _ = app.handle.send(Request::ApplicationGloballyActivated(pid));
                         // A busy app answers late and would hold the keyboard until then. Its
-                        // answer settles what is unclear now: new or minimized windows.
+                        // answer settles what is unclear now: new or minimized windows. If the
+                        // focused window is gone, its close, still to come, picks the next one.
+                        let focused = self.layout_manager.layout_engine.focused_window();
                         if self.focus.pending().is_none()
+                            && !focused.is_some_and(|wid| self.is_ordered_out(wid))
                             && !self.windows.has_pending_window_for_pid(pid)
                             && !self.windows.window_ids_for_pid(pid).any(|wid| {
                                 self.windows.window(wid).is_some_and(|w| w.info.is_minimized)
