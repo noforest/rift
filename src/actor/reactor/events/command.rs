@@ -111,7 +111,10 @@ impl Reactor {
             self.workspace_switch_manager.mark_workspace_switch_inactive();
         }
 
-        let response = if is_virtual_workspace_command {
+        let moved = moves_workspace_membership
+            .then(|| self.layout_manager.layout_engine.focused_window())
+            .flatten();
+        let mut response = if is_virtual_workspace_command {
             command_space
                 .map(|space| {
                     self.layout_manager.layout_engine.handle_virtual_workspace_command(
@@ -264,6 +267,16 @@ impl Reactor {
             // A float made tiled is still in front of the others: have them raised over it.
             self.focus.restack = self.floats(space).collect();
             self.focus.restack.reverse();
+        }
+        // The focused window left: focus the next one as if it had closed.
+        if let Some(space) = response.layout_space
+            && let Some(moved) = moved
+            && self.window_in_non_active_workspace(space, moved)
+            && response.focus_window.take_if(|next| *next != moved).is_some()
+        {
+            let engine = &self.layout_manager.layout_engine;
+            let next_float = engine.is_window_floating(moved).then(|| self.top_float(space, moved));
+            self.refocus_state = RefocusState::Pending(space, next_float.flatten());
         }
         self.reconcile_layout_response(changes, response, fallback);
         if is_move_node {

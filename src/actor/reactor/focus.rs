@@ -149,6 +149,8 @@ pub(super) struct FocusState {
     superseded: VecDeque<(WindowId, Instant)>,
     /// The floats, bottom to top, as they will be once the latest explicit focus lands.
     pub(super) restack: Vec<WindowId>,
+    /// A tile opened, which macOS puts over the floats, and they are not back above it yet.
+    pub(super) tile_opened: bool,
     pub(super) self_raise_watch: Option<SelfRaiseWatch>,
     /// The window whose covers are coming back. Until then hover would see it uncovered.
     pub(super) recovering: Option<(WindowId, Instant)>,
@@ -249,6 +251,7 @@ impl Reactor {
             self.focus.self_raise_watch = None;
         }
         if let Some((window, warp)) = plan.focus_window {
+            self.focus.tile_opened = false;
             // A window focused in place has focus but may be covered.
             let behind = self.main_window_tracker.in_place;
             let mut force_raise = behind.is_some_and(|(focused, _)| focused == window)
@@ -286,6 +289,12 @@ impl Reactor {
                 force_raise = true;
                 in_place |= !self.layout_manager.layout_engine.is_window_floating(window);
             }
+            // A float can have focus behind another window, as after a hover.
+            force_raise |= !in_place
+                && self.layout_manager.layout_engine.is_window_floating(window)
+                && space.is_some_and(|space| {
+                    self.stacked_windows(space).next().is_some_and(|front| front != window)
+                });
             self.focus.latest = Some(FocusIntent {
                 window,
                 pointer: plan.pointer,
@@ -552,12 +561,7 @@ impl Reactor {
         let Some(window) = self.main_window().filter(|window| window.pid != pid) else {
             return;
         };
-        if self.focus.pending().is_some()
-            || self.focus.stacking.is_some()
-            || !matches!(self.menu_state, MenuState::Closed)
-            || self.is_mission_control_active()
-            || self.is_in_drag()
-            || self.transient_focus.windows.values().any(|t| t.visible && t.space == space)
+        if self.blocks_stacking(space)
             || !self.is_workspace_focus_candidate(space, window)
             || !self.apps.get(&pid).is_some_and(|app| self.is_bound_elsewhere(space, &app.info))
             || self.is_behind_another(window, space)
@@ -573,6 +577,51 @@ impl Reactor {
             current: Vec::new(),
         });
         self.advance_stacking(generation, false);
+    }
+
+    fn blocks_stacking(&self, space: SpaceId) -> bool {
+        self.focus.pending().is_some()
+            || self.focus.stacking.is_some()
+            || !matches!(self.menu_state, MenuState::Closed)
+            || self.is_mission_control_active()
+            || self.is_in_drag()
+            || self.transient_focus.windows.values().any(|t| t.visible && t.space == space)
+    }
+
+    /// Bring the floats back above a new tile, in their order, once macOS has focused it.
+    pub(super) fn raise_floats_over_opened_tile(&mut self) {
+        let Some(tile) = self.main_window().filter(|_| self.focus.tile_opened) else { return };
+        let Some(space) = self.assigned_space_for_window_id(tile) else { return };
+        let engine = &self.layout_manager.layout_engine;
+        let opened = self.windows.opened_at(tile);
+        if opened.is_none_or(|at| at.elapsed() >= super::REPLACEMENT_HOLD)
+            || engine.is_window_floating(tile)
+            || engine.focused_window() != Some(tile)
+            || self.blocks_stacking(space)
+            || !self
+                .stacked_windows(space)
+                .skip_while(|&wid| wid != tile)
+                .any(|wid| engine.is_window_floating(wid))
+        {
+            return;
+        }
+        self.focus.tile_opened = false;
+        let mut order: Vec<_> = self.floats(space).collect();
+        order.reverse();
+        self.focus.restack = order.clone();
+        // Only raising a float of its own app can take the focus from the tile. Focusing it for
+        // nothing would make some apps raise it again.
+        let sibling = order.iter().any(|float| float.pid == tile.pid);
+        self.submit_focus(
+            FocusPlan {
+                raise_windows: order.chunk_by(|a, b| a.pid == b.pid).map(<[_]>::to_vec).collect(),
+                focus_window: sibling.then_some((tile, None)),
+                focus_quiet: Quiet::Yes,
+                in_place: true,
+                ..Default::default()
+            },
+            None,
+        );
     }
 
     /// Whether raising `window` would cover another window, or put a tile above a float.
@@ -618,7 +667,12 @@ impl Reactor {
     }
 
     fn dispatch_focus(&mut self) {
-        let Some(intent) = &mut self.focus.latest else { return };
+        let Some(intent) = &mut self.focus.latest else {
+            self.focus.restack.clear();
+            return;
+        };
+        // The windows just stacked can still be reported as focused.
+        intent.sample_after = Instant::now();
         let window = intent.window;
         let retry = intent.force_raise && !intent.in_place || intent.corrected;
         let mode = if !retry
@@ -660,6 +714,7 @@ impl Reactor {
         self.cancel_focus();
         self.focus.superseded.clear();
         self.focus.restack.clear();
+        self.focus.tile_opened = false;
         self.expect_input_raise();
     }
 

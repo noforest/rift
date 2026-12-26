@@ -3226,6 +3226,7 @@ impl Reactor {
                 warp_authority = self.focus.warp_authority();
             }
         }
+        self.raise_floats_over_opened_tile();
         if let Some(point) = changes.mouse_warp {
             self.queue_warp(point, warp_authority.clone());
         }
@@ -5931,7 +5932,9 @@ impl Reactor {
                 self.refocus_state = RefocusState::None;
                 (
                     space,
-                    window.or_else(|| self.layout_manager.layout_engine.selected_window(space)),
+                    window
+                        .or_else(|| self.layout_manager.layout_engine.selected_window(space))
+                        .or_else(|| self.floats(space).next()),
                     false,
                 )
             } else {

@@ -461,6 +461,16 @@ impl Reactor {
         {
             self.mark_urgent(changes, window);
         }
+        // Without any focus, Rift is starting and only finds the window.
+        let engine = &self.layout_manager.layout_engine;
+        if effects.source_workspace.is_none()
+            && engine.focused_window().is_some()
+            && !engine.is_window_floating(window)
+            && let Some(space) = self.assigned_space_for_window_id(window)
+            && !self.window_in_non_active_workspace(space, window)
+        {
+            self.focus.tile_opened = true;
+        }
         // The app came forward to open this window, not for its hidden one, and the user has not
         // moved on since.
         if effects.source_workspace.is_none()

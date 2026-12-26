@@ -691,6 +691,66 @@ fn shrink(mut steps: Vec<Step>, mut error: String) -> (Vec<Step>, String) {
     }
 }
 
+/// Play `actions`, each once macOS has reported the effects of the previous one.
+fn play(salt: u32, actions: &[Action]) -> Sim {
+    let mut sim = Sim::new();
+    for (index, &action) in actions.iter().enumerate() {
+        let result = sim.play(Step { action, late: false, salt });
+        assert_eq!(result, Ok(()), "salt {salt}, step {index} of {actions:?}");
+    }
+    window_server::set_space_window_list_for_connection_override(None);
+    sim
+}
+
+#[test]
+fn a_new_tile_opens_below_the_floats_and_keeps_the_focus() {
+    // Two floats of the first app, then a tile of a new app or of the same one.
+    for app in [0, 1] {
+        for salt in 1..20 {
+            let sim = play(salt, &[Open(true, 0), Open(true, 1), Open(false, app)]);
+            let order: Vec<_> = sim.shown().iter().map(|window| window.idx.get()).collect();
+            assert_eq!(order, [2, 1, 3]);
+            assert_eq!(sim.raised, None, "focused again, the tile's app raised it");
+        }
+    }
+}
+
+#[test]
+fn a_new_tile_stays_in_front_while_a_menu_is_open_or_once_another_window_has_focus() {
+    for case in ["menu", "moved on"] {
+        let mut sim = play(1, &[Open(true, 0)]);
+        let float = sim.shown()[0];
+        if case == "menu" {
+            sim.reactor.menu_state = MenuState::Open(FIRST_PID + 1);
+        }
+        let tile = sim.open(false, 0);
+        if case == "moved on" {
+            sim.make_key(float, false);
+        }
+        sim.settle().unwrap();
+        window_server::set_space_window_list_for_connection_override(None);
+        assert_eq!(sim.shown(), [tile, float], "{case}");
+        assert_eq!(sim.key, Some(if case == "menu" { tile } else { float }), "{case}");
+    }
+}
+
+#[test]
+fn a_hovered_tile_made_floating_comes_in_front() {
+    // The salt sets the order in which the threads report.
+    for salt in 1..20 {
+        play(salt, &[Open(false, 0), Open(false, 0), Hover(1), ToggleFloat]);
+    }
+}
+
+#[test]
+fn moving_a_window_away_focuses_the_front_float_without_reordering() {
+    // The last one is a float, or the only tile.
+    for floating in [true, false] {
+        let sim = play(1, &[Open(true, 0), Open(true, 0), Open(floating, 0), Move(1)]);
+        assert_eq!(sim.key, Some(sim.shown()[0]));
+    }
+}
+
 #[test]
 fn random_actions_keep_focus_order_and_places() {
     let seeds = std::env::var("RIFT_SEQUENCES").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
