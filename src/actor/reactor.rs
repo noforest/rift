@@ -1727,15 +1727,26 @@ impl Reactor {
                     // changes still wait for the app thread's resolved activation.
                     // Leaving a window that is gone (closed, minimized) is macOS
                     // picking a successor, not the user asking to go there.
-                    if previous_native_focus.is_some_and(|previous| {
-                        previous.pid == window.pid
-                            && previous != window
+                    let previous = previous_native_focus.filter(|&previous| {
+                        previous != window
                             && self.windows.contains_window(previous)
                             && !self.windows.is_temporarily_unavailable(previous)
-                    }) {
-                        if self.auto_switch_to_window_workspace(changes, Some(window)) {
-                            return Ok(());
-                        }
+                    });
+                    if previous.is_some_and(|previous| previous.pid == window.pid)
+                        && self.auto_switch_to_window_workspace(changes, Some(window))
+                    {
+                        return Ok(());
+                    }
+                    // macOS can focus a tile before Rift hears that the float it left closed.
+                    let engine = &self.layout_manager.layout_engine;
+                    if let Some(previous) = previous
+                        && engine.is_window_floating(previous)
+                        && !engine.is_window_floating(window)
+                        && self.is_ordered_out(previous)
+                        && let Some(float) = self.top_float(reported_space, previous)
+                    {
+                        self.refocus_state = RefocusState::Pending(reported_space, Some(float));
+                        return Ok(());
                     }
                 }
                 if self.layout_manager.layout_engine.focused_window() == Some(window) {
@@ -5461,6 +5472,13 @@ impl Reactor {
         true
     }
 
+    fn is_ordered_out(&self, window: WindowId) -> bool {
+        self.windows
+            .window(window)
+            .and_then(|state| state.info.sys_id)
+            .is_none_or(|id| window_server::window_ordered_in(id) == Some(false))
+    }
+
     fn capture_auto_switch_rollback(
         &self,
         space: SpaceId,
@@ -5718,11 +5736,11 @@ impl Reactor {
             if let Some((space, window)) = changes.fallback_focus {
                 self.refocus_state = RefocusState::None;
                 (space, window, true)
-            } else if let RefocusState::Pending(space) = self.refocus_state {
+            } else if let RefocusState::Pending(space, window) = self.refocus_state {
                 self.refocus_state = RefocusState::None;
                 (
                     space,
-                    self.layout_manager.layout_engine.selected_window(space),
+                    window.or_else(|| self.layout_manager.layout_engine.selected_window(space)),
                     false,
                 )
             } else {
@@ -5753,13 +5771,11 @@ impl Reactor {
             }
         }
         if let Some(window) = window {
-            if workspace_switch {
-                self.layout_manager.layout_engine.commit_workspace_focus(
-                    &mut self.windows,
-                    space,
-                    Some(window),
-                );
-            }
+            self.layout_manager.layout_engine.commit_workspace_focus(
+                &mut self.windows,
+                space,
+                Some(window),
+            );
             if !workspace_switch || self.main_window() != Some(window) {
                 self.stage_layout_focus(changes, Vec::new(), window, Quiet::Yes);
             }
@@ -5980,7 +5996,7 @@ impl Reactor {
             || self.layout_manager.layout_engine.focused_window() == Some(window_id))
             && self.window_in_non_active_workspace(space, window_id)
         {
-            self.refocus_state = RefocusState::Pending(space);
+            self.refocus_state = RefocusState::Pending(space, None);
         }
     }
 
@@ -5998,23 +6014,25 @@ impl Reactor {
     }
 
     fn prepare_refocus_before_removal(&mut self, event: &LayoutEvent) {
-        if !matches!(event, LayoutEvent::AppClosed(_) | LayoutEvent::WindowRemoved(_)) {
-            return;
-        }
-        let focused = self.layout_manager.layout_engine.focused_window().or_else(|| {
+        let departs = |wid: &WindowId| match event {
+            LayoutEvent::AppClosed(pid) => wid.pid == *pid,
+            LayoutEvent::WindowRemoved(removed) => wid == removed,
+            _ => false,
+        };
+        let engine = &self.layout_manager.layout_engine;
+        let focused = engine.focused_window().or_else(|| {
             // AX suspension clears current focus before authoritative removal arrives.
             // Use workspace history without visibility filtering: the departing window
             // may already be ordered out or absent from the window store.
+            // It can miss floats, so check the last focused float first.
+            if let Some(float) = engine.last_floating_focus().filter(departs) {
+                return Some(float);
+            }
             let space = self.workspace_command_space()?;
-            let workspaces = self.layout_manager.layout_engine.workspaces();
+            let workspaces = engine.workspaces();
             workspaces.last_focused_window(space, workspaces.active_workspace(space)?)
         });
-        let removed_focus = match event {
-            LayoutEvent::AppClosed(pid) => focused.filter(|wid| wid.pid == *pid),
-            LayoutEvent::WindowRemoved(wid) if focused == Some(*wid) => focused,
-            _ => None,
-        };
-        if let Some(wid) = removed_focus
+        if let Some(wid) = focused.filter(departs)
             && let Some(space) = self
                 .layout_manager
                 .layout_engine
@@ -6048,8 +6066,27 @@ impl Reactor {
                     return;
                 }
             }
-            self.refocus_state = RefocusState::Pending(space);
+            // Focusing a tile can raise it over the other floating windows.
+            let next_float = engine.is_window_floating(wid).then(|| self.top_float(space, wid));
+            self.refocus_state = RefocusState::Pending(space, next_float.flatten());
         }
+    }
+
+    /// The frontmost floating window of the active workspace, other than `except`.
+    fn top_float(&self, space: SpaceId, except: WindowId) -> Option<WindowId> {
+        let engine = &self.layout_manager.layout_engine;
+        if engine.active_layout_mode_at(space) == crate::common::config::LayoutMode::Floating {
+            return None;
+        }
+        window_server::space_window_list_for_connection(&[space.get()], 0, false)
+            .into_iter()
+            .filter_map(|id| self.windows.tracked_window_id(WindowServerId::new(id)))
+            .find(|&wid| {
+                wid != except
+                    && engine.is_window_floating(wid)
+                    && self.windows.can_place_window(wid)
+                    && self.is_workspace_focus_candidate(space, wid)
+            })
     }
 
     #[instrument(skip(self))]

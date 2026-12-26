@@ -55,7 +55,8 @@ pub enum StaleCleanupState {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RefocusState {
     None,
-    Pending(SpaceId),
+    /// The space, and the window to prefer over its selected tile.
+    Pending(SpaceId, Option<WindowId>),
 }
 
 #[derive(Debug)]

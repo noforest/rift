@@ -433,7 +433,7 @@ impl Reactor {
             && self.activation_window(window.pid) == Some(window)
             && !self.auto_switch_to_window_workspace(changes, Some(window))
         {
-            self.refocus_state = RefocusState::Pending(space);
+            self.refocus_state = RefocusState::Pending(space, None);
         }
     }
 
@@ -510,7 +510,7 @@ impl Reactor {
         // Rejoin the tree even while the owner is dormant; arrange only a visible one.
         self.reconcile_window_membership(changes, window, Some(target));
         if available {
-            self.refocus_state = RefocusState::Pending(target);
+            self.refocus_state = RefocusState::Pending(target, None);
             changes.arrange(Some(target), Presentation::Animated);
             changes.refresh_ffm = true;
         }

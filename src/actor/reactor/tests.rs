@@ -5933,7 +5933,7 @@ fn pending_removal_refocus_during_auto_switch_uses_workspace_selection() {
     reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, window));
     let (raise_tx, mut raise_rx) = actor::channel();
     reactor.focus_plans = Some(raise_tx);
-    reactor.refocus_state = RefocusState::Pending(space);
+    reactor.refocus_state = RefocusState::Pending(space, None);
     reactor
         .workspace_switch_manager
         .start_workspace_switch(space, WorkspaceSwitchOrigin::Auto);
@@ -7474,6 +7474,83 @@ fn focusing_a_tile_keeps_floating_windows_above_it() {
     // Verification would raise it over the float.
     let below_a_sibling = focus_tile_with_float(1, 0., &[float, second, first], hover);
     assert!(below_a_sibling.is_none());
+}
+
+#[test]
+fn closing_a_focused_float_focuses_the_next_float_instead_of_a_tile() {
+    let (tile, next, closed) = (WindowId::new(1, 1), WindowId::new(2, 1), WindowId::new(3, 1));
+    for case in [
+        "destroyed",
+        "suspended first",
+        "app quit",
+        "tile app activated first",
+        "tile focused first",
+        "tile clicked",
+    ] {
+        for floating in [true, false] {
+            let (mut apps, mut reactor) = test_context();
+            let space = SpaceId::new(1);
+            let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+            apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+            for window in [next, closed] {
+                let id = WindowServerId::new(window.pid as u32 * 10_000 + 1);
+                let info = make_window_info(screen, Some(id), "Other", None);
+                apps.make_app_and_settle(&mut reactor, window.pid, vec![info]);
+                reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, window));
+                if floating || window == next {
+                    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+                }
+            }
+            apps.simulate_until_quiet(&mut reactor);
+            reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, tile));
+            reactor.handle_event(Event::ApplicationGloballyActivated(closed.pid));
+            reactor.handle_event(Event::WindowServerFocusChanged(closed, space, None));
+            let (raise_tx, mut raise_rx) = actor::channel();
+            reactor.focus_plans = Some(raise_tx);
+
+            let order = [closed, tile, next].map(|wid| reactor.test_window_server_id(wid).as_u32());
+            window_server::set_space_window_list_for_connection_override(Some(order.to_vec()));
+            match case {
+                "destroyed" => reactor.handle_event(Event::WindowDestroyed(closed)),
+                "suspended first" => {
+                    let wsid = reactor.test_window_server_id(closed);
+                    reactor.handle_event(Event::WindowInvalidated(
+                        closed,
+                        super::WindowInvalidationSource::AxDestroyedNotification,
+                    ));
+                    reactor.handle_event(Event::WindowClosed(wsid));
+                }
+                "tile focused first" | "tile clicked" => {
+                    let id = reactor.test_window_server_id(closed);
+                    let clicked = case == "tile clicked";
+                    window_server::set_window_ordered_in_override(id, Some(clicked));
+                    reactor.handle_event(Event::ApplicationGloballyActivated(tile.pid));
+                    reactor.handle_event(Event::WindowServerFocusChanged(tile, space, None));
+                    window_server::set_window_ordered_in_override(id, None);
+                    if !clicked {
+                        reactor.handle_event(Event::ApplicationThreadTerminated(closed.pid));
+                    }
+                }
+                _ => {
+                    if case != "app quit" {
+                        reactor.handle_event(Event::ApplicationGloballyActivated(tile.pid));
+                    }
+                    reactor.handle_event(Event::ApplicationThreadTerminated(closed.pid));
+                }
+            }
+            window_server::set_space_window_list_for_connection_override(None);
+
+            let focused: Vec<_> = std::iter::from_fn(|| raise_rx.try_recv().ok())
+                .filter_map(|(_, plan)| Some(plan.focus_window?.0))
+                .collect();
+            let expected = match case {
+                "tile clicked" => vec![],
+                "tile focused first" if !floating => vec![],
+                _ => vec![if floating { next } else { tile }],
+            };
+            assert_eq!(focused, expected, "{case}, floating: {floating}");
+        }
+    }
 }
 
 #[test]

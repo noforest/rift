@@ -303,6 +303,8 @@ pub(crate) struct WorkspaceLayoutQuerySnapshot {
 impl LayoutEngine {
     pub fn focused_window(&self) -> Option<WindowId> { self.focused_window }
 
+    pub(crate) fn last_floating_focus(&self) -> Option<WindowId> { self.floating.last_focus() }
+
     pub(crate) fn apply_window_drop(
         &mut self,
         request: crate::layout_engine::WindowDropRequest,
