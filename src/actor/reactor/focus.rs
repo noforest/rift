@@ -598,7 +598,11 @@ impl Reactor {
             || !matches!(self.menu_state, MenuState::Closed)
             || self.is_mission_control_active()
             || self.is_in_drag()
-            || self.transient_focus.windows.values().any(|t| t.visible && t.space == space)
+            || self
+                .transient_focus
+                .windows
+                .iter()
+                .any(|(&id, t)| t.visible && t.space == space && self.is_unmanaged_transient(id))
     }
 
     /// Bring the floats back above a new tile, in their order, once macOS has focused it.

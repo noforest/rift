@@ -18096,6 +18096,61 @@ fn manage_rule_admits_a_window_ax_reports_as_a_dialog() {
 }
 
 #[test]
+fn manage_rule_floats_a_standalone_modal_dialog() {
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    for (root, title, admitted) in [
+        (true, "Configure", true),
+        (true, "", false),
+        (false, "Configure", false),
+    ] {
+        let cfg = crate::common::config::VirtualWorkspaceSettings {
+            app_rules: vec![crate::common::config::AppWorkspaceRule {
+                ax_subrole: Some("AXDialog".into()),
+                title_regex: Some(".".into()),
+                manage: Some(true),
+                floating: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut reactor = test_reactor_with_workspace_settings(&cfg);
+        let mut apps = Apps::new();
+        let mut dialog = make_window(2);
+        dialog.ax_role = Some("AXWindow".into());
+        dialog.ax_subrole = Some("AXDialog".into());
+        dialog.is_standard = false;
+        dialog.is_root = root;
+        dialog.title = title.into();
+        reactor.transient_focus.native(WindowServerId::new(10002), 1, space, true);
+        apps.make_app_and_settle_on_screen(
+            &mut reactor,
+            screen,
+            space,
+            1,
+            vec![make_window(1), dialog],
+        );
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        let wid = WindowId::new(1, 2);
+        let case = format!("root = {root}, title = {title:?}");
+        assert_eq!(reactor.windows.is_admitted(wid), admitted, "{case}");
+        assert_eq!(
+            reactor.test_active_workspace_windows(space).contains(&wid),
+            admitted,
+            "{case}"
+        );
+        assert_eq!(
+            reactor.layout_manager.layout_engine.is_window_floating(wid),
+            admitted,
+            "{case}"
+        );
+        assert_eq!(reactor.transient_blocks_mouse_focus(), !admitted, "{case}");
+        let id = reactor.test_window_server_id(wid);
+        assert_eq!(reactor.is_unmanaged_transient(id), !admitted, "{case}");
+    }
+}
+
+#[test]
 fn only_current_actor_exit_clears_native_blockers() {
     let (_, mut reactor, space, main, info) = pending_activation_context();
     let active = reactor.apps[&main.pid].handle.clone();

@@ -5351,15 +5351,16 @@ impl Reactor {
             t.visible
                 && self.main_window_tracker.is_globally_frontmost(t.pid)
                 && self.active_spaces.contains(&t.space)
-                // A rule-admitted AXDialog window is managed content. Its guard
-                // entry comes from the heuristic the rule overrode, so it must
-                // not disable focus-follows-mouse. Native transients always block.
-                && (t.native
-                    || self
-                        .windows
-                        .tracked_window_id(*id)
-                        .is_none_or(|wid| !self.windows.is_admitted(wid)))
+                && self.is_unmanaged_transient(*id)
         })
+    }
+
+    /// A rule-admitted AXDialog window is managed content. Its guard entry comes
+    /// from the heuristic the rule overrode, so it must not hold back focus or stacking.
+    fn is_unmanaged_transient(&self, id: WindowServerId) -> bool {
+        self.windows
+            .tracked_window_id(id)
+            .is_none_or(|wid| !self.windows.is_admitted(wid))
     }
 
     fn can_focus_on_mouse_over(&self, wid: WindowId, space: Option<SpaceId>) -> bool {
