@@ -857,7 +857,12 @@ fn is_ignored_own_window(wid: u32, cid: i32) -> bool {
 }
 
 #[cfg(test)]
-pub fn get_window_at_point(_point: CGPoint) -> Option<WindowServerId> { None }
+thread_local! {
+    pub(crate) static TEST_WINDOW_AT_POINT: std::cell::Cell<Option<WindowServerId>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn get_window_at_point(_point: CGPoint) -> Option<WindowServerId> { TEST_WINDOW_AT_POINT.get() }
 
 #[cfg(not(test))]
 pub fn get_window_at_point(mut point: CGPoint) -> Option<WindowServerId> {

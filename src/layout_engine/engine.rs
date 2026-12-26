@@ -3484,6 +3484,7 @@ impl LayoutEngine {
                     let remaining_windows =
                         self.workspaces.windows_in_active_workspace(window_store, op_space);
                     if let Some(&new_focus) = remaining_windows.first() {
+                        self.commit_workspace_focus(window_store, op_space, Some(new_focus));
                         return EventResponse {
                             changed: true,
                             layout_space: Some(op_space),

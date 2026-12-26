@@ -150,7 +150,8 @@ struct PendingNativeFullscreenState {
 struct WindowServerRecord {
     window_id: Option<WindowId>,
     visible: bool,
-    observed: bool,
+    /// Since when it is on screen without its app having reported it.
+    observed: Option<Instant>,
     space: Option<SpaceId>,
     /// Workspace active when the window last appeared, until its first assignment.
     appeared_on: Option<VirtualWorkspaceId>,
@@ -162,7 +163,7 @@ impl WindowServerRecord {
     fn is_empty(&self) -> bool {
         self.window_id.is_none()
             && !self.visible
-            && !self.observed
+            && self.observed.is_none()
             && self.space.is_none()
             && self.appeared_on.is_none()
             && self.info.is_none()
@@ -1046,7 +1047,7 @@ impl WindowStore {
             let window = self.windows.entry(wid).or_default();
             changed |= std::mem::replace(&mut window.visibility, visibility) != visibility;
         } else if !visible {
-            record.observed = false;
+            record.observed = None;
         }
         self.prune_window_server_record(wsid);
         changed
@@ -1088,27 +1089,28 @@ impl WindowStore {
 
     pub fn mark_window_server_observed(&mut self, wsid: WindowServerId) -> bool {
         let record = self.server_record_mut(wsid);
-        let changed = !record.observed;
-        record.observed = true;
+        let changed = record.observed.is_none();
+        record.observed.get_or_insert_with(Instant::now);
         changed
     }
 
     pub fn clear_window_server_observed(&mut self, wsid: WindowServerId) -> bool {
-        let changed = self.window_servers.get(&wsid).is_some_and(|record| record.observed);
+        let changed =
+            self.window_servers.get(&wsid).is_some_and(|record| record.observed.is_some());
         if let Some(record) = self.window_servers.get_mut(&wsid) {
-            record.observed = false;
+            record.observed = None;
         }
         self.prune_window_server_record(wsid);
         changed
     }
 
     pub fn is_window_server_observed(&self, wsid: WindowServerId) -> bool {
-        self.window_servers.get(&wsid).is_some_and(|record| record.observed)
+        self.window_servers.get(&wsid).is_some_and(|record| record.observed.is_some())
     }
 
     pub fn has_pending_window_for_pid(&self, pid: i32) -> bool {
         self.window_servers.values().any(|record| {
-            record.observed
+            record.observed.is_some()
                 && record.visible
                 && record.window_id.is_none()
                 && record.info.is_some_and(|info| info.pid == pid)
@@ -1139,7 +1141,9 @@ impl WindowStore {
     }
 
     pub(crate) fn opened_at(&self, window: WindowId) -> Option<Instant> {
-        self.record(window)?.opened_at
+        self.record(window).and_then(|record| record.opened_at).or_else(|| {
+            self.window_servers.get(&WindowServerId::new(window.idx.get()))?.observed
+        })
     }
 
     pub(crate) fn take_appeared_on(&mut self, window: WindowId) -> Option<VirtualWorkspaceId> {
@@ -1156,7 +1160,7 @@ impl WindowStore {
         if let Some(record) = self.window_servers.get_mut(&wsid) {
             record.window_id = None;
             record.visible = false;
-            record.observed = false;
+            record.observed = None;
             record.space = None;
             record.appeared_on = None;
             record.info = None;

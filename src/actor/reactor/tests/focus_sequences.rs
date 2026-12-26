@@ -124,6 +124,7 @@ impl Sim {
         reactor.config.settings.focus_follows_mouse = true;
         reactor.config.settings.auto_switch_workspace_on_activation = false;
         window_server::TEST_DESKTOP_FOCUS_SUCCEEDS.set(true);
+        window_server::TEST_WINDOW_AT_POINT.set(None);
         let (tx, notify) = actor::channel();
         reactor.window_notify_tx = Some(tx);
         reactor.handle_event(space_state_event(vec![SCREEN], vec![Some(SpaceId::new(1))]));
@@ -360,6 +361,8 @@ impl Sim {
 
     fn hover(&mut self, window: WindowId) {
         let id = WindowServerId::new(window.idx.get());
+        window_server::set_cursor_location_override(Some(self.frame(window).mid()));
+        window_server::TEST_WINDOW_AT_POINT.set(Some(id));
         self.reactor.handle_loop_event(Event::MouseMoved(id));
         self.reactor.handle_loop_event(Event::MouseMoved(id));
     }
@@ -465,7 +468,13 @@ impl Sim {
                 refused = matches!(step.action, Hover(_))
                     && window.pid == SELF_RAISER
                     && self.reactor.would_raise_itself(window, SpaceId::new(1));
-                target = if refused { key } else { Some(window) };
+                // A hand resting on the mouse does not undo a command still in progress: then
+                // Rift only has to agree with macOS.
+                let under = window_server::TEST_WINDOW_AT_POINT.get();
+                let resting = matches!(step.action, Hover(_))
+                    && self.reactor.focus.pending().is_some_and(|intent| !intent.pointer)
+                    && under == Some(WindowServerId::new(window.idx.get()));
+                target = if refused { key } else { Some(window).filter(|_| !resting) };
                 self.hover(window);
                 if matches!(step.action, Click(_)) {
                     self.reactor.handle_loop_event(Event::FocusInput);
@@ -748,6 +757,58 @@ fn moving_a_window_away_focuses_the_front_float_without_reordering() {
     for floating in [true, false] {
         let sim = play(1, &[Open(true, 0), Open(true, 0), Open(floating, 0), Move(1)]);
         assert_eq!(sim.key, Some(sim.shown()[0]));
+    }
+}
+
+/// Play `actions`, each late or not, and return the window that ends with the keyboard.
+fn plays(actions: &[(Action, bool)]) -> Option<WindowId> {
+    let mut sim = Sim::new();
+    for &(action, late) in actions {
+        if let Err(error) = sim.play(Step { action, late, salt: 1 }) {
+            panic!("{action:?}: {error}");
+        }
+    }
+    sim.key
+}
+
+#[test]
+fn a_hover_during_a_command_focuses_once_the_command_is_done() {
+    let (first, second) = (WindowId::new(FIRST_PID, 1), WindowId::new(FIRST_PID, 2));
+    let open = [(Open(false, 0), false), (Open(false, 1), false)];
+    // The pointer stops on the second window before macOS confirms the command.
+    let hover = [(Prev, true), (Hover(1), false)];
+    assert_eq!(plays(&[&open[..], &hover].concat()), Some(second));
+    // A hand resting there since before the command does not undo it.
+    let rest = [(Hover(0), false)];
+    assert_eq!(plays(&[&open[..], &rest, &hover].concat()), Some(first));
+}
+
+#[test]
+fn moving_a_window_away_tells_the_layout_which_one_has_focus() {
+    plays(&[(Open(false, 0), false), (Open(false, 1), false), (Move(1), false), (Next, false)]);
+}
+
+#[test]
+fn a_quick_return_from_an_empty_workspace_takes_focus_back_from_the_desktop() {
+    plays(&[(Open(false, 0), false), (Switch(1), true), (Switch(0), false)]);
+}
+
+#[test]
+fn closing_the_last_window_leaves_the_focus_to_one_opening() {
+    for app in [0, 1] {
+        plays(&[(Open(false, 0), false), (Close(0), true), (Open(false, app), false)]);
+    }
+}
+
+#[test]
+fn a_window_opening_right_after_a_command_keeps_focus() {
+    for app in [0, 1] {
+        plays(&[
+            (Open(true, 0), false),
+            (Open(true, 1), false),
+            (Prev, true),
+            (Open(true, app), false),
+        ]);
     }
 }
 

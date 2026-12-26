@@ -162,6 +162,15 @@ impl MainWindowTracker {
         }
     }
 
+    /// The desktop just took focus, which macOS reports late, or never if Finder was active.
+    pub(super) fn focus_desktop(&mut self) {
+        self.window_server_focus = None;
+        self.sampled_at = Some(Instant::now());
+        if let Some(app) = self.global_frontmost.and_then(|pid| self.apps.get_mut(&pid)) {
+            app.is_frontmost = false;
+        }
+    }
+
     pub fn main_window(&self) -> Option<WindowId> {
         let Some(pid) = self.global_frontmost else {
             return None;

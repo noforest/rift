@@ -155,6 +155,10 @@ pub(super) struct FocusState {
     /// The window whose covers are coming back. Until then hover would see it uncovered.
     pub(super) recovering: Option<(WindowId, Instant)>,
     pub(super) input_at: Option<Instant>,
+    /// The last window the pointer hit.
+    pub(super) hovered: Option<WindowServerId>,
+    /// Whether the pointer entered it while a command's focus was landing.
+    pub(super) missed_hover: bool,
     /// Apps that order their window front once it is key, which macOS cannot prevent.
     /// By bundle id, to survive a relaunch.
     self_raisers: HashSet<String>,
@@ -715,6 +719,7 @@ impl Reactor {
         self.focus.superseded.clear();
         self.focus.restack.clear();
         self.focus.tile_opened = false;
+        self.focus.missed_hover = false;
         self.expect_input_raise();
     }
 
@@ -732,11 +737,30 @@ impl Reactor {
             .is_some_and(|intent| now >= intent.authority.deadline)
         {
             self.cancel_focus();
+            // macOS refused: the next command must start from the window that has focus.
+            if let Some(window) = self.main_window()
+                && self.layout_manager.layout_engine.focused_window() != Some(window)
+                && let Some(space) = self.focus_space(window)
+            {
+                self.handle_event(Event::WindowServerFocusChanged(window, space, None));
+            }
         }
         if let Some(stack) = &self.focus.stacking
             && now >= stack.authority.deadline
         {
             self.advance_stacking(stack.authority.generation, true);
+        }
+        self.replay_missed_hover();
+    }
+
+    /// The pointer may have stopped since, so no other move would focus the window.
+    pub(super) fn replay_missed_hover(&mut self) {
+        if self.focus.pending().is_none()
+            && std::mem::take(&mut self.focus.missed_hover)
+            && let Some(window) = self.focus.hovered
+            && window_server::window_under_cursor() == Some(window)
+        {
+            self.handle_loop_event(Event::MouseMoved(window));
         }
     }
 
@@ -786,6 +810,20 @@ impl Reactor {
                 quiet
             }
         })
+    }
+
+    /// A window that opened after the pending focus was asked for keeps the focus it just got.
+    pub(super) fn yield_focus_to_new(&mut self, window: WindowId) -> bool {
+        let Some(intent) = &self.focus.latest else { return false };
+        let asked_at = intent.authority.deadline - FOCUS_LIFETIME;
+        let new = window != intent.window
+            && self.hidden_assigned_space_for_window_id(window).is_none()
+            && self.windows.opened_at(window).is_some_and(|at| at > asked_at);
+        if new {
+            self.cancel_focus();
+            self.focus.missed_hover = false;
+        }
+        new
     }
 
     fn record_focus_sample(&mut self, window: Option<WindowId>, at: Instant) {

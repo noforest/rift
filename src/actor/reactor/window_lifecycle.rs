@@ -244,6 +244,8 @@ impl Reactor {
         info: WindowInfo,
         observed_at: Instant,
     ) -> (bool, bool) {
+        // A busy app reports its window late.
+        let opened_at = self.windows.opened_at(wid).unwrap_or(observed_at);
         if let Some(old) = self.windows.record(wid).and_then(|r| r.window_server_id())
             && Some(old) != info.sys_id
         {
@@ -266,7 +268,7 @@ impl Reactor {
             (false, restored, geometry_changed)
         } else {
             self.windows.insert_window(wid, info.into());
-            self.windows.note_opened(wid, observed_at);
+            self.windows.note_opened(wid, opened_at);
             (true, false, false)
         };
         if minimized || restored {

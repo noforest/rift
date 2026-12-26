@@ -1257,6 +1257,11 @@ impl Reactor {
             }
             Event::MouseMoved(wsid) => {
                 self.suppress_auto_workspace_switch_until_input = false;
+                // A hand resting on the mouse must not undo a command.
+                if self.focus.hovered.replace(wsid) != Some(wsid) {
+                    self.focus.missed_hover =
+                        self.focus.pending().is_some_and(|intent| !intent.pointer);
+                }
                 if let Some(window) = self.windows.tracked_window_id(wsid)
                     && (self.main_window() == Some(window)
                         || crate::sys::app::is_own_window_focused(window))
@@ -1515,6 +1520,7 @@ impl Reactor {
         }
         self.release_parks(Instant::now());
         self.drag_manager.sync_motion_gate();
+        self.replay_missed_hover();
     }
 
     fn dispatch(&mut self, mut event: Event, changes: &mut Changes) -> anyhow::Result<()> {
@@ -1592,6 +1598,7 @@ impl Reactor {
             self.suppress_auto_workspace_switch_until_input = false;
         }
         if matches!(event, Event::MouseUp(_) | Event::Command(_)) {
+            self.focus.missed_hover = false;
             self.workspace_switch_manager.clear_auto_rollback();
         }
 
@@ -1638,6 +1645,16 @@ impl Reactor {
             && self.main_window_tracker.native_sample_is_stale(at)
         {
             return Ok(());
+        }
+        let focused = match event {
+            Event::WindowServerFocusChanged(window, space, at) => Some((window, space, at)),
+            Event::FocusVerified(_, space, Some(window), at) => Some((window, space, Some(at))),
+            _ => None,
+        };
+        if let Some((window, space, at)) = focused
+            && self.yield_focus_to_new(window)
+        {
+            event = Event::WindowServerFocusChanged(window, space, at);
         }
         self.main_window_tracker.resolve_in_place(&mut event, self.focus.target());
         let previous_native_focus = self.main_window_tracker.window_server_focus();
@@ -3140,6 +3157,7 @@ impl Reactor {
         if changes.focus.is_none()
             && self.focus.pending().is_none()
             && let Some(space) = changes.desktop_focus
+            && !self.opening_window_has_focus(space)
         {
             self.focus_desktop_if_active_workspace_empty(space);
         }
@@ -5945,6 +5963,9 @@ impl Reactor {
         }
         let mut window = self.visible_focus_candidate_in_active_workspace(space, preferred);
         if window.is_none() {
+            if !workspace_switch && self.opening_window_has_focus(space) {
+                return;
+            }
             if self.focus_desktop_if_active_workspace_empty(space) {
                 if changes.desktop_focus == Some(space) {
                     changes.desktop_focus = None;
@@ -6127,6 +6148,7 @@ impl Reactor {
             return false;
         }
         self.focus_input();
+        self.main_window_tracker.focus_desktop();
         // This activates Finder, which may own a window on another workspace.
         self.suppress_auto_workspace_switch_until_input = true;
 
@@ -6234,6 +6256,20 @@ impl Reactor {
             .is_some_and(|window_workspace| window_workspace != active_workspace)
     }
 
+    fn native_focus(&self, _space: SpaceId) -> Option<WindowId> {
+        #[cfg(not(test))]
+        return window_server::key_focused_window(_space);
+        #[cfg(test)]
+        self.native_focus_for_removal
+    }
+
+    /// A window that is opening can have focus before Rift hears of it.
+    fn opening_window_has_focus(&self, space: SpaceId) -> bool {
+        self.native_focus(space).is_some_and(|window| {
+            self.windows.is_window_server_observed(WindowServerId::new(window.idx.get()))
+        })
+    }
+
     fn prepare_refocus_before_removal(&mut self, event: &LayoutEvent) {
         let departs = |wid: &WindowId| match event {
             LayoutEvent::AppClosed(pid) => wid.pid == *pid,
@@ -6264,14 +6300,8 @@ impl Reactor {
             // A native tab departure can arrive before either AX or the debounced
             // WindowServer focus notification. Sample native focus before raising
             // a fallback, otherwise that raise can steal focus from the new tab.
-            #[cfg(not(test))]
-            let native_focus = matches!(event, LayoutEvent::WindowRemoved(_))
-                .then(|| window_server::key_focused_window(space))
-                .flatten();
-            #[cfg(test)]
-            let native_focus = self.native_focus_for_removal;
             if matches!(event, LayoutEvent::WindowRemoved(_))
-                && let Some(native) = native_focus
+                && let Some(native) = self.native_focus(space)
                 && native.pid == wid.pid
                 && native != wid
             {
