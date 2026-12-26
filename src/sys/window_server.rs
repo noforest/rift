@@ -684,7 +684,7 @@ pub(crate) fn focus_desktop(
         }
         let pid = window.pid();
         let psn = desktop_psn(ProcessSerialNumber::for_pid(pid), || registered_psn(pid))?;
-        make_key_window_with_psn(psn, id, true, || true).ok()
+        make_key_window_with_psn(psn, id, || true).ok()
     };
 
     let focus_role_window = || {
@@ -1200,11 +1200,11 @@ pub(crate) fn make_key_window_while(
     wsid: WindowServerId,
     authorized: impl Fn() -> bool,
 ) -> Result<(), CGError> {
-    make_key_window_with_psn(ProcessSerialNumber::for_pid(pid)?, wsid, true, authorized)
+    make_key_window_with_psn(ProcessSerialNumber::for_pid(pid)?, wsid, authorized)
 }
 
-/// Give `wsid` the keyboard without changing the window order. `main` is the main window of
-/// its app. As yabai's `window_manager_focus_window_without_raise`, minus the click.
+/// Give `wsid` the keyboard without asking its app to raise it. `main` is the main window of
+/// its app. As yabai's `window_manager_focus_window_without_raise`.
 pub(crate) fn make_key_window_in_place(
     pid: pid_t,
     wsid: WindowServerId,
@@ -1235,13 +1235,12 @@ pub(crate) fn make_key_window_in_place(
         // Finish the pair even on supersession: the app would stay inactive.
         cg_ok(unsafe { SLPSPostEventRecordTo(&psn, event.as_ptr()) })?;
     }
-    make_key_window_with_psn(psn, wsid, false, authorized)
+    make_key_window_with_psn(psn, wsid, authorized)
 }
 
 fn make_key_window_with_psn(
     psn: ProcessSerialNumber,
     wsid: WindowServerId,
-    click: bool,
     authorized: impl Fn() -> bool,
 ) -> Result<(), CGError> {
     #[allow(non_upper_case_globals)]
@@ -1261,8 +1260,8 @@ fn make_key_window_with_psn(
         if authorized() {
             cg_ok(_SLPSSetFrontProcessWithOptions(&psn, wsid.0, kCPSUserGenerated))?;
         }
-        // The records are a mouse down and up. Some apps order their window front when clicked.
-        if click && authorized() {
+        // A mouse down and up: without them the app comes forward with no key window.
+        if authorized() {
             cg_ok(SLPSPostEventRecordTo(&psn, event1.as_ptr()))?;
             // Once the first record is sent, finish the pair even on supersession.
             cg_ok(SLPSPostEventRecordTo(&psn, event2.as_ptr()))?;

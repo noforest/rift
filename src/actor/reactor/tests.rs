@@ -7929,6 +7929,33 @@ fn hovering_a_window_behind_another_of_its_app_focuses_it_in_place() {
 }
 
 #[test]
+fn a_window_focused_in_place_stays_main_when_its_app_confirms_it() {
+    let (behind, front) = (WindowId::new(1, 1), WindowId::new(1, 2));
+    for confirmed_first in [true, false] {
+        let (mut apps, mut reactor, space) = overlapping_siblings(false);
+        hover(&mut reactor, behind);
+        let (_, generation, _) = focus_requests(&mut apps)[0];
+        let result = focus::FocusExecution::NativeOnly;
+        reactor.handle_event(Event::FocusExecuted(behind, generation, result));
+
+        let confirmed = Event::ApplicationMainWindowChanged(1, Some(behind), Quiet::No);
+        // WindowServer still reports the front window of the app.
+        let verified = Event::FocusVerified(generation, space, Some(front), Instant::now());
+        let events = if confirmed_first {
+            [confirmed, verified]
+        } else {
+            [verified, confirmed]
+        };
+        for event in events {
+            reactor.handle_event(event);
+        }
+        assert_eq!(reactor.main_window(), Some(behind), "confirmed first: {confirmed_first}");
+        assert!(reactor.focus.pending().is_none());
+        assert!(focus_requests(&mut apps).is_empty(), "confirmed first: {confirmed_first}");
+    }
+}
+
+#[test]
 fn explicit_actions_raise_a_float_that_a_hover_already_focused() {
     let (behind, front) = (WindowId::new(1, 1), WindowId::new(1, 2));
     let actions: [(&str, fn(&mut Reactor, WindowId)); 3] = [
