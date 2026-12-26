@@ -4795,6 +4795,29 @@ fn cycle_workspace_windows_scrolling_warps_mouse() {
 }
 
 #[test]
+fn next_and_prev_window_cycle_tiles_then_floating_windows() {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    reactor.handle_event(space_state_event(vec![shared_left()], vec![Some(space)]));
+    apps.make_app_and_settle(&mut reactor, 1, make_windows(2));
+    apps.make_app_and_settle(&mut reactor, 2, make_windows(1));
+    let (first, second, float) = (WindowId::new(1, 1), WindowId::new(1, 2), WindowId::new(2, 1));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, float));
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+    apps.simulate_until_quiet(&mut reactor);
+
+    let mut step = |command| {
+        reactor.handle_test_layout_command(command);
+        apps.simulate_until_quiet(&mut reactor);
+        reactor.layout_manager.layout_engine.focused_window().unwrap()
+    };
+    let forward = [(); 3].map(|()| step(LayoutCommand::NextWindow));
+    assert_eq!(forward, [first, second, float]);
+    let backward = [(); 3].map(|()| step(LayoutCommand::PrevWindow));
+    assert_eq!(backward, [second, first, float]);
+}
+
+#[test]
 fn next_and_prev_window_cycle_every_available_member_of_a_stack() {
     let (mut apps, mut reactor) = test_context();
     let space = SpaceId::new(1);
