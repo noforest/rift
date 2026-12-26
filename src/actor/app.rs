@@ -650,6 +650,8 @@ pub enum Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameMode {
     Full,
+    /// A full write that hides the window, so it leaves the screen before it resizes.
+    Park,
     Position,
 }
 
@@ -897,7 +899,7 @@ impl FrameWrites {
     fn between(current: CGRect, target: CGRect, mode: FrameMode) -> Self {
         Self {
             position: !current.origin.same_as(target.origin),
-            size: mode == FrameMode::Full && !current.size.same_as(target.size),
+            size: mode != FrameMode::Position && !current.size.same_as(target.size),
         }
     }
 
@@ -933,6 +935,7 @@ fn write_frame(
     elem: &impl FrameTarget,
     current: CGRect,
     mut target: CGRect,
+    mode: FrameMode,
     mut writes: FrameWrites,
 ) -> Result<FrameWrites, AxError> {
     // Moving before growing avoids clamping at a screen edge; shrinking first
@@ -960,14 +963,15 @@ fn write_frame(
         }
         writes.position = false;
     }
-    if writes.position && writes.size && grows && shrinks {
+    let parking = mode == FrameMode::Park;
+    if writes.position && writes.size && grows && shrinks && !parking {
         let shrunk = CGSize::new(
             target.size.width.min(current.size.width),
             target.size.height.min(current.size.height),
         );
         failed.size = failed_with(elem.set_size(shrunk));
     }
-    let move_first = grows || right_edge_shrink;
+    let move_first = grows || right_edge_shrink || parking;
     if writes.position && move_first {
         failed.position = failed_with(elem.set_position(target.origin));
     }
@@ -1008,10 +1012,10 @@ fn reconcile_frame(
     let mut failed = FrameWrites::default();
     if planned.any() {
         before_write();
-        failed = write_frame(elem, hint, target, planned)?;
+        failed = write_frame(elem, hint, target, mode, planned)?;
     }
     let mut frame = if !failed.any()
-        && mode == FrameMode::Full
+        && mode != FrameMode::Position
         && let Some(observed) = elem.cgs_frame()
         && observed.same_as(target)
     {
@@ -1034,7 +1038,7 @@ fn reconcile_frame(
             size: missed.size,
         };
         before_write();
-        let fix_failed = write_frame(elem, frame, target, fix)?;
+        let fix_failed = write_frame(elem, frame, target, mode, fix)?;
         failed.position |= fix_failed.position;
         failed.size |= fix_failed.size;
         frame = elem.frame()?;
@@ -1042,7 +1046,12 @@ fn reconcile_frame(
     // The accepted size may differ (Terminal character cells, app minima).
     // Reuse the readback already required by reconciliation, never requested size.
     let constrained = constrain(CGRect::new(target.origin, frame.size));
-    if !failed.position && !constrained.origin.same_as(frame.origin) && bounds.is_some() {
+    // Resizing after the move may have pulled a parked window back.
+    let pulled_back = mode == FrameMode::Park && (planned.size || missed.size);
+    if !failed.position
+        && !constrained.origin.same_as(frame.origin)
+        && (bounds.is_some() || pulled_back)
+    {
         before_write();
         elem.set_position(constrained.origin)?;
         frame = elem.frame()?;
@@ -1095,7 +1104,7 @@ fn write_interactive_frame(
         *hint = frame;
     } else if set_size || (source != FrameSource::Drag && !hint.size.same_as(frame.size)) {
         let both = FrameWrites { position: true, size: true };
-        let _ = write_frame(elem, *hint, frame, both);
+        let _ = write_frame(elem, *hint, frame, FrameMode::Full, both);
         *hint = frame;
     } else {
         let _ = elem.set_position(frame.origin);
@@ -3455,6 +3464,32 @@ mod frame_tests {
         let target = rect(10.0, 20.0, 300.0, 200.0);
         assert_eq!(reconcile(&window, target).unwrap(), target);
         assert_eq!(*window.calls.borrow(), ["position", "size", "frame"]);
+    }
+
+    #[test]
+    fn parking_moves_before_resizing_and_again_only_if_the_resize_moved_it() {
+        let from = rect(100., 100., 600., 800.);
+        let parked = CGPoint::new(1439., 350.);
+        let display = Some(rect(0., 0., 1440., 900.));
+        let once = &["position", "size", "frame"][..];
+        let again = &["position", "size", "frame", "position", "frame"][..];
+        for (mode, size, display, calls) in [
+            (FrameMode::Park, CGSize::new(500., 500.), None, once),
+            (FrameMode::Park, CGSize::new(700., 500.), None, once),
+            (FrameMode::Park, CGSize::new(500., 500.), display, again),
+            (FrameMode::Full, CGSize::new(500., 500.), None, &[
+                "size", "position", "frame",
+            ]),
+        ] {
+            let window = FakeWindow {
+                frame: Cell::new(from),
+                display,
+                ..Default::default()
+            };
+            let target = CGRect::new(parked, size);
+            assert_eq!(reconcile_frame(&window, from, target, mode, || {}).unwrap(), target);
+            assert_eq!(*window.calls.borrow(), calls, "{mode:?} {size:?} {display:?}");
+        }
     }
 
     #[test]

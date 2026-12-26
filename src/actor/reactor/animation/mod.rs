@@ -691,15 +691,20 @@ impl AnimationManager {
                 .unwrap_or_default();
             if direct {
                 anim.mark_handled(wid);
+                let mode = if is_active { FrameMode::Full } else { FrameMode::Park };
+                let frames = vec![(wid, target_frame)];
                 if !is_active
                     && wsid.is_some()
                     && let Some(held) = reactor.workspace_switch_manager.held_parks.get_mut(&space)
                 {
-                    let frames = vec![(wid, target_frame)];
-                    held.parks.push((wid.pid, txid, FrameMode::Full, frames));
-                } else if let Err(e) =
-                    handle.send(Request::set_window_frame(wid, target_frame, txid, true))
-                {
+                    held.parks.push((wid.pid, txid, mode, frames));
+                } else if let Err(e) = handle.send(Request::SetWindowFrames(
+                    frames,
+                    txid,
+                    mode,
+                    true,
+                    Default::default(),
+                )) {
                     debug!(?wid, ?e, "Failed to send frame request");
                     continue;
                 }
@@ -767,7 +772,7 @@ impl AnimationManager {
         let mut held = held_parks.get_mut(&space);
         let active = reactor.layout_manager.layout_engine.workspaces().active_workspace(space);
         let mut per_app: HashMap<
-            (pid_t, bool, bool),
+            (pid_t, bool, bool, bool),
             (Vec<(WindowId, CGRect, bool)>, Vec<(WindowId, CGRect)>),
         > = HashMap::default();
         let mut any_frame_changed = false;
@@ -797,7 +802,9 @@ impl AnimationManager {
             any_frame_changed = true;
             // Without a server id, a later write could not supersede a held one.
             let park = held.is_some() && !is_active && window.info.sys_id.is_some();
-            let (frames, positions) = per_app.entry((wid.pid, constrained, park)).or_default();
+            let (frames, positions) = per_app
+                .entry((wid.pid, constrained, is_active, park))
+                .or_default();
             if position_when_same_size && write.covers_size(target.size, current.size) {
                 window.frame_monotonic = CGRect::new(target.origin, current.size);
                 positions.push((wid, target));
@@ -816,7 +823,7 @@ impl AnimationManager {
         } else {
             (1, 0)
         };
-        for ((pid, constrained, park), (mut frames, positions)) in per_app {
+        for ((pid, constrained, is_active, park), (mut frames, positions)) in per_app {
             let Some(app_state) = reactor.apps.get(&pid) else {
                 continue;
             };
@@ -826,8 +833,9 @@ impl AnimationManager {
                 frames.sort_by_key(|&(_, _, grows)| !grows);
             }
             let full: Vec<_> = frames.into_iter().map(|(w, f, _)| (w, f)).collect();
+            let full_mode = if is_active { FrameMode::Full } else { FrameMode::Park };
             for (slot, mode, list) in [
-                (full_slot, FrameMode::Full, full),
+                (full_slot, full_mode, full),
                 (pos_slot, FrameMode::Position, positions),
             ] {
                 if list.is_empty() {
@@ -835,7 +843,7 @@ impl AnimationManager {
                 }
                 for &(wid, frame) in &list {
                     if let Some(wsid) = reactor.windows.window(wid).and_then(|w| w.info.sys_id) {
-                        if mode == FrameMode::Full {
+                        if mode != FrameMode::Position {
                             reactor.window_tx_store.insert(wsid, txid, frame);
                         } else {
                             reactor.window_tx_store.insert_position(wsid, txid, frame);

@@ -5723,7 +5723,7 @@ fn topology_change_clears_stale_pending_hide_target_before_next_workspace_layout
     assert!(
         requests.iter().any(|req| {
             matches!(req,
-                Request::SetWindowFrames(frames, _, crate::actor::app::FrameMode::Full, true, _)
+                Request::SetWindowFrames(frames, _, crate::actor::app::FrameMode::Park, true, _)
                     if frames.iter().any(|(req_wid, frame)| *req_wid == wid && frame.same_as(hidden_target))
             )
         }),

@@ -1,6 +1,7 @@
 use test_log::test;
 
 use super::*;
+use crate::actor::app::FrameMode;
 
 const SCREEN: CGRect = CGRect {
     origin: CGPoint { x: 0., y: 0. },
@@ -113,6 +114,39 @@ fn an_old_window_that_moves_during_the_hold_stays_held() {
         }
         ack(&mut reactor, app(2));
         assert_eq!(writes(&mut apps), [(app(1), false)], "animate: {animate}");
+    }
+}
+
+#[test]
+fn a_new_window_bound_for_a_hidden_workspace_is_parked_before_it_resizes() {
+    use crate::common::config::{AppWorkspaceRule, VirtualWorkspaceSettings};
+    for animate in [false, true] {
+        let mut apps = Apps::new();
+        let mut reactor = test_reactor_with_workspace_settings(&VirtualWorkspaceSettings {
+            app_rules: vec![AppWorkspaceRule {
+                app_id: Some("com.testapp2".into()),
+                workspace: Some(WorkspaceSelector::Index(1)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (animation_tx, _animation_rx) = animation::AnimationSender::channel();
+        reactor.animation_tx = animate.then_some(animation_tx);
+        reactor.config.settings.animate = animate;
+        let space = SpaceId::new(1);
+        apps.make_app_and_settle_on_screen(&mut reactor, SCREEN, space, 1, make_windows(1));
+        reactor.handle_events(apps.make_app(2, make_windows(1)));
+        let modes: Vec<_> = apps
+            .requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::SetWindowFrames(frames, _, mode, ..) if frames[0].0 == app(2) => {
+                    Some(mode)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(modes, [FrameMode::Park], "animate: {animate}");
     }
 }
 
