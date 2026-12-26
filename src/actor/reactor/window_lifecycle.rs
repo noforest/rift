@@ -8,7 +8,7 @@ use crate::model::window_store::NativeFullscreenTransition;
 use crate::model::{AppRuleEffects, AppRuleResult, WindowRuleContext};
 use crate::sys::geometry::SameAs;
 use crate::sys::screen::SpaceId;
-use crate::sys::window_server::{WindowServerId, WindowServerInfo};
+use crate::sys::window_server::{self, WindowServerId, WindowServerInfo};
 
 impl Reactor {
     pub(super) fn assign_observed_window(
@@ -206,6 +206,10 @@ impl Reactor {
             self.windows.track_window_server_info(native);
         }
         self.observe_ax_window(changes, wid, info);
+        // Rift stops listening to a closed window, so its reopening goes unreported.
+        if let Some(native) = native.filter(|info| window_server::window_is_ordered_in(info.id)) {
+            self.windows.mark_window_visible(native.id);
+        }
         self.admit_ax_window(changes, wid);
         changes.refresh_notifications = true;
     }

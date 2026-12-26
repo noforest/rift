@@ -1931,6 +1931,12 @@ impl Reactor {
                 return Ok(());
             }
             Event::WindowMinimized(wid) | Event::WindowDeminiaturized(wid) => {
+                // An app whose window was minimized is not about to show its first one.
+                if matches!(event, Event::WindowMinimized(_))
+                    && self.main_window_tracker.is_globally_frontmost(wid.pid)
+                {
+                    self.main_window_tracker.frontmost_since = None;
+                }
                 self.observe_window_minimization(
                     changes,
                     wid,
@@ -5165,7 +5171,12 @@ impl Reactor {
             && tracker.global_frontmost().is_some_and(|pid| {
                 !self.iter_active_spaces().any(|space| {
                     let windows = workspaces.windows_in_active_workspace(&self.windows, space);
-                    windows.iter().any(|w| w.pid == pid && self.windows.is_visible_admitted(*w))
+                    windows.iter().any(|&w| {
+                        // macOS may not report that a window came back: ask before holding.
+                        w.pid == pid
+                            && (self.windows.is_visible_admitted(w)
+                                || self.windows.is_admitted(w) && !self.is_ordered_out(w))
+                    })
                 })
             })
     }

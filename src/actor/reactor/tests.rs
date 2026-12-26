@@ -7829,6 +7829,55 @@ fn hovering_a_tile_waits_briefly_for_the_first_window_of_the_frontmost_app() {
 }
 
 #[test]
+fn a_reopened_window_does_not_hold_off_the_pointer() {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    let wid = WindowId::new(2, 1);
+    let wsid = WindowServerId::new(20001);
+    let info = make_window_info(screen, Some(wsid), "Reopened", None);
+    apps.make_app_and_settle(&mut reactor, 2, vec![info.clone()]);
+
+    // Closing only hides the window. It is ordered in again before Rift listens to it.
+    reactor.handle_event(Event::WindowServerHidden(wsid));
+    reactor.commit_test(|reactor, changes| reactor.retire_window(changes, wid));
+    window_server::set_window_spaces_override(wsid, Some(vec![1]));
+    window_server::set_window_ordered_in_override(wsid, Some(true));
+    let native = WindowServerInfo {
+        id: wsid,
+        pid: 2,
+        layer: 0,
+        frame: screen,
+        min_frame: CGSize::ZERO,
+        max_frame: CGSize::ZERO,
+        attributes: Default::default(),
+    };
+    reactor.handle_event(Event::WindowCreated(wid, info, Some(native), None));
+    let visible = reactor.windows.is_window_visible(wsid);
+
+    reactor.config.settings.focus_follows_mouse = true;
+    reactor.handle_event(Event::ApplicationGloballyActivated(1));
+    reactor.handle_event(Event::MouseMoved(wsid));
+    reactor.handle_event(Event::ApplicationGloballyActivated(2));
+    let pending = reactor.focus.pending().map(|intent| intent.window);
+    // A stale flag alone must not hold the pointer either.
+    reactor.windows.mark_window_hidden(wsid);
+    let blocked = reactor.blocks_mouse_focus();
+    // Off screen, only its minimization tells that no window is on its way.
+    window_server::set_window_ordered_in_override(wsid, Some(false));
+    let blocked_off_screen = reactor.blocks_mouse_focus();
+    reactor.handle_event(Event::WindowMinimized(wid));
+    let blocked_minimized = reactor.blocks_mouse_focus();
+    window_server::set_window_spaces_override(wsid, None);
+    window_server::set_window_ordered_in_override(wsid, None);
+    assert_eq!(pending, Some(wid), "the activation cancelled the hover's focus");
+    assert!(!blocked);
+    assert!(visible);
+    assert_eq!((blocked_off_screen, blocked_minimized), (true, false));
+}
+
+#[test]
 fn focus_follows_mouse_raise_is_quiet_so_stale_main_window_cannot_switch_workspace() {
     let (mut apps, mut reactor) = test_context();
     let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
