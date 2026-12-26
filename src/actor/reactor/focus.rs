@@ -28,6 +28,8 @@ const STACK_BUDGET: Duration = Duration::from_millis(250);
 const SELF_RAISE_WINDOW: Duration = Duration::from_millis(300);
 /// How long a click or an app switch can still raise a window.
 const INPUT_RAISE_HOLD: Duration = Duration::from_millis(500);
+/// How far, in points, a hand resting on the mouse can move the pointer.
+const RESTING_DISTANCE: f64 = 8.;
 
 #[derive(Clone, Debug)]
 pub struct FocusAuthority {
@@ -156,9 +158,9 @@ pub(super) struct FocusState {
     /// The window whose covers are coming back. Until then hover would see it uncovered.
     pub(super) recovering: Option<(WindowId, Instant)>,
     pub(super) input_at: Option<Instant>,
-    /// The last window the pointer hit.
-    pub(super) hovered: Option<WindowServerId>,
-    /// Whether the pointer entered it while a command's focus was landing.
+    /// Where the pointer was at the last command, until it really moves.
+    pub(super) resting_at: Option<CGPoint>,
+    /// Whether the pointer really moved while an explicit focus was landing.
     pub(super) missed_hover: bool,
     /// Apps that order their window front once it is key, which macOS cannot prevent.
     /// By bundle id, to survive a relaunch.
@@ -766,11 +768,21 @@ impl Reactor {
     pub(super) fn replay_missed_hover(&mut self) {
         if self.focus.pending().is_none()
             && std::mem::take(&mut self.focus.missed_hover)
-            && let Some(window) = self.focus.hovered
-            && window_server::window_under_cursor() == Some(window)
+            && let Some(window) = window_server::window_under_cursor()
         {
             self.handle_loop_event(Event::MouseMoved(window));
         }
+    }
+
+    /// Whether the pointer has not really moved since the last command, which it must not undo.
+    pub(super) fn pointer_rests(&mut self) -> bool {
+        let Some(from) = self.focus.resting_at else { return false };
+        let rests = window_server::current_cursor_location()
+            .is_ok_and(|at| (at.x - from.x).hypot(at.y - from.y) <= RESTING_DISTANCE);
+        if !rests {
+            self.focus.resting_at = None;
+        }
+        rests
     }
 
     pub(super) fn overview_focus_outcome(&self, stamp: Instant, focused: bool) {

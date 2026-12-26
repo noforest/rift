@@ -349,7 +349,10 @@ impl Sim {
         self.settle()?;
         self.reactor.expire_focus(Instant::now() + Duration::from_secs(2));
         self.settle()?;
+        // Stands for time passing, not for a click.
+        let resting_at = self.reactor.focus.resting_at;
         self.reactor.handle_event(Event::FocusInput);
+        self.reactor.focus.resting_at = resting_at;
         self.reactor.focus.input_at = None;
         let long_ago = Instant::now().checked_sub(Duration::from_secs(60));
         self.reactor.main_window_tracker.frontmost_since = long_ago;
@@ -359,9 +362,24 @@ impl Sim {
         Ok(())
     }
 
+    /// The pointer moves by `distance` and is over `window`.
+    fn nudge(&mut self, window: WindowId, distance: f64) {
+        let mut point = window_server::current_cursor_location().unwrap();
+        point.x += distance;
+        let id = WindowServerId::new(window.idx.get());
+        window_server::set_cursor_location_override(Some(point));
+        window_server::TEST_WINDOW_AT_POINT.set(Some(id));
+        self.reactor.handle_loop_event(Event::MouseMoved(id));
+    }
+
     fn hover(&mut self, window: WindowId) {
         let id = WindowServerId::new(window.idx.get());
-        window_server::set_cursor_location_override(Some(self.frame(window).mid()));
+        let mut point = self.frame(window).mid();
+        // Always a real move, even inside the same window.
+        if window_server::current_cursor_location().is_ok_and(|at| (at.x - point.x).abs() < 20.) {
+            point.x += 40.;
+        }
+        window_server::set_cursor_location_override(Some(point));
         window_server::TEST_WINDOW_AT_POINT.set(Some(id));
         self.reactor.handle_loop_event(Event::MouseMoved(id));
         self.reactor.handle_loop_event(Event::MouseMoved(id));
@@ -469,13 +487,7 @@ impl Sim {
                 refused = matches!(step.action, Hover(_))
                     && window.pid == SELF_RAISER
                     && self.reactor.would_raise_itself(window, SpaceId::new(1));
-                // A hand resting on the mouse does not undo a command still in progress: then
-                // Rift only has to agree with macOS.
-                let under = window_server::TEST_WINDOW_AT_POINT.get();
-                let resting = matches!(step.action, Hover(_))
-                    && self.reactor.focus.pending().is_some_and(|intent| !intent.pointer)
-                    && under == Some(WindowServerId::new(window.idx.get()));
-                target = if refused { key } else { Some(window).filter(|_| !resting) };
+                target = if refused { key } else { Some(window) };
                 covers = self.above(window);
                 self.hover(window);
                 if matches!(step.action, Click(_)) {
@@ -777,27 +789,66 @@ fn moving_a_window_away_focuses_the_front_float_without_reordering() {
     }
 }
 
-/// Play `actions`, each late or not, and return the window that ends with the keyboard.
-fn plays(actions: &[(Action, bool)]) -> Option<WindowId> {
+fn plays(actions: &[(Action, bool)]) -> Sim {
     let mut sim = Sim::new();
     for &(action, late) in actions {
         if let Err(error) = sim.play(Step { action, late, salt: 1 }) {
             panic!("{action:?}: {error}");
         }
     }
-    sim.key
+    sim
 }
 
 #[test]
 fn a_hover_during_a_command_focuses_once_the_command_is_done() {
-    let (first, second) = (WindowId::new(FIRST_PID, 1), WindowId::new(FIRST_PID, 2));
-    let open = [(Open(false, 0), false), (Open(false, 1), false)];
     // The pointer stops on the second window before macOS confirms the command.
-    let hover = [(Prev, true), (Hover(1), false)];
-    assert_eq!(plays(&[&open[..], &hover].concat()), Some(second));
-    // A hand resting there since before the command does not undo it.
-    let rest = [(Hover(0), false)];
-    assert_eq!(plays(&[&open[..], &rest, &hover].concat()), Some(first));
+    let sim = plays(&[
+        (Open(false, 0), false),
+        (Open(false, 1), false),
+        (Prev, true),
+        (Hover(1), false),
+    ]);
+    assert_eq!(sim.key, Some(WindowId::new(FIRST_PID, 2)));
+}
+
+#[test]
+fn a_hand_resting_on_the_mouse_does_not_undo_a_command() {
+    let open = [(Open(false, 0), false), (Open(false, 1), false), (Open(false, 1), false)];
+    let hover = (Hover(0), false);
+    let ends: [&[(Action, bool)]; 3] = [
+        &[hover, (Next, false)],
+        // Another tile can slide under the pointer.
+        &[hover, (Layout(LayoutMode::Floating), false)],
+        // The pointer moves on the other workspace.
+        &[
+            hover,
+            (Next, false),
+            (Switch(1), false),
+            (Open(false, 1), false),
+            hover,
+            (Switch(0), false),
+        ],
+    ];
+    for (end, late) in ends.into_iter().flat_map(|end| [(end, true), (end, false)]) {
+        for (distance, other) in [(1., 0), (9., 0), (9., 1)] {
+            let mut actions = [&open[..], end].concat();
+            actions.last_mut().unwrap().1 = late;
+            let mut sim = plays(&actions);
+            let kept = sim.reactor.layout_manager.layout_engine.focused_window();
+            let others: Vec<_> =
+                sim.shown().into_iter().filter(|&window| Some(window) != kept).collect();
+            for _ in 0..2 {
+                sim.nudge(others[0], 1.);
+            }
+            sim.settle().unwrap();
+            assert_eq!(sim.key, kept, "{actions:?}");
+            // Its first event counts, even if the pointer stops there.
+            sim.nudge(others[other], distance);
+            sim.settle().unwrap();
+            let expected = if distance > 8. { Some(others[other]) } else { kept };
+            assert_eq!(sim.key, expected, "{actions:?} {distance}");
+        }
+    }
 }
 
 #[test]

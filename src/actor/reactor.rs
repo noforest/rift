@@ -1257,11 +1257,9 @@ impl Reactor {
             }
             Event::MouseMoved(wsid) => {
                 self.suppress_auto_workspace_switch_until_input = false;
-                // A hand resting on the mouse must not undo a command.
-                if self.focus.hovered.replace(wsid) != Some(wsid) {
-                    self.focus.missed_hover =
-                        self.focus.pending().is_some_and(|intent| !intent.pointer);
-                }
+                let rests = self.pointer_rests();
+                self.focus.missed_hover =
+                    !rests && self.focus.pending().is_some_and(|intent| !intent.pointer);
                 if let Some(window) = self.windows.tracked_window_id(wsid)
                     && (self.main_window() == Some(window)
                         || crate::sys::app::is_own_window_focused(window))
@@ -1282,9 +1280,15 @@ impl Reactor {
                     // reconciliation when focus already matches the hit.
                     return;
                 }
+                if rests {
+                    return;
+                }
                 Event::MouseMoved(wsid)
             }
             Event::MouseMovedToEmptyDisplay(point) => {
+                if self.pointer_rests() {
+                    return;
+                }
                 let previous = self.default_query_space();
                 if self.activate_empty_display_at_point(point) {
                     self.publish_pointer_display_change(previous);
@@ -1443,6 +1447,7 @@ impl Reactor {
         // not commit camera presentations or trigger layout/focus side effects.
         if matches!(event, Event::FocusInput) {
             self.focus_input();
+            self.focus.resting_at = None;
             self.suppress_auto_workspace_switch_until_input = false;
             self.workspace_switch_manager.clear_auto_rollback();
             return;
@@ -1599,6 +1604,9 @@ impl Reactor {
         }
         if matches!(event, Event::MouseUp(_) | Event::Command(_)) {
             self.focus.missed_hover = false;
+            self.focus.resting_at = matches!(event, Event::Command(_))
+                .then(|| window_server::current_cursor_location().ok())
+                .flatten();
             self.workspace_switch_manager.clear_auto_rollback();
         }
 
