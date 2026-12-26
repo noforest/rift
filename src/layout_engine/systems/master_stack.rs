@@ -575,8 +575,30 @@ impl LayoutSystem for MasterStackLayoutSystem {
         match change {
             WindowChange::Add(layout, window, _) => self.add_window_after_selection(layout, window),
             WindowChange::Remove(window) | WindowChange::RemoveAndRebalance(window) => {
+                let masters = |system: &Self, layout| -> Vec<_> {
+                    let (_, master, _) = system.region_roots(layout);
+                    system.tiles.windows_from(master, Some(master), true).collect()
+                };
+                let slots: Vec<_> = self
+                    .tiles
+                    .layout_roots
+                    .keys()
+                    .filter(|&layout| {
+                        self.tiles.window_at(self.tiles.selection(layout)) == Some(window)
+                    })
+                    .filter_map(|layout| {
+                        let slot = masters(self, layout).iter().position(|&wid| wid == window)?;
+                        Some((layout, slot))
+                    })
+                    .collect();
                 for info in self.tiles.remove_window(window) {
-                    self.distribute_regions(info.layout);
+                    // The window promoted into the slot of the selected one is the next selected.
+                    if self.distribute_regions(info.layout)
+                        && let Some(&(layout, slot)) = slots.iter().find(|s| s.0 == info.layout)
+                        && let Some(&next) = masters(self, layout).get(slot)
+                    {
+                        let _ = self.tiles.focus(layout, Focus::Select(next));
+                    }
                 }
             }
             WindowChange::CloseApp(pid) => {
@@ -771,6 +793,35 @@ mod tests {
     use crate::layout_engine::ResizeOrientation;
 
     fn w(idx: u32) -> WindowId { WindowId::new(1, idx) }
+
+    #[test]
+    fn removing_a_window_selects_the_one_that_takes_its_place() {
+        for master_side in [MasterStackSide::Left, MasterStackSide::Right] {
+            for removed in 0..5 {
+                let mut system = MasterStackLayoutSystem::new(MasterStackSettings {
+                    master_count: 2,
+                    master_side,
+                    ..Default::default()
+                });
+                let layout = system.create_layout();
+                (1..=5).for_each(|idx| system.add_window_after_selection(layout, w(idx)));
+                let (_, master, stack) = system.region_roots(layout);
+                let order = |system: &MasterStackLayoutSystem| -> Vec<_> {
+                    let tiles = &system.tiles;
+                    let masters = tiles.windows_from(master, Some(master), true);
+                    masters.chain(tiles.windows_from(stack, Some(stack), true)).collect()
+                };
+                let window = order(&system)[removed];
+                let _ = system.focus(layout, Focus::Select(window));
+                system.update(WindowChange::Remove(window));
+                assert_eq!(
+                    system.selected_window(layout),
+                    Some(order(&system)[removed.min(3)]),
+                    "{master_side:?}, {removed}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn region_identity_and_grouping_survive_removal_and_settings_reload() {

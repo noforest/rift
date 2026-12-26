@@ -5261,6 +5261,10 @@ fn singleton_raise_is_skipped_only_when_nothing_can_be_above_the_window() {
     apps.make_app_and_settle(&mut reactor, 2, make_windows(1));
     let window = WindowId::new(1, 1);
     let sibling = WindowId::new(1, 2);
+    for wid in [window, sibling] {
+        let wsid = reactor.test_window_server_id(wid);
+        window_server::set_window_ordered_in_override(wsid, Some(true));
+    }
     let focus = |reactor: &mut Reactor, window: WindowId| {
         reactor.handle_event(Event::ApplicationGloballyActivated(window.pid));
         reactor.handle_event(Event::WindowServerFocusChanged(window, space, None));
@@ -8028,6 +8032,7 @@ fn overlapping_siblings(floating_layout: bool) -> (Apps, Reactor, SpaceId) {
         }
         let wsid = reactor.test_window_server_id(window);
         window_server::set_window_spaces_override(wsid, Some(vec![1]));
+        window_server::set_window_ordered_in_override(wsid, Some(true));
     }
     apps.simulate_until_quiet(&mut reactor);
     reactor.handle_event(Event::ApplicationGloballyActivated(1));
@@ -11454,6 +11459,11 @@ fn native_tab_departure_preserves_focus_before_notifications_and_discovery() {
         apps.make_app_and_settle(&mut reactor, 2, make_windows(if discovered { 2 } else { 1 }));
         reactor.handle_event(Event::ApplicationGloballyActivated(2));
         reactor.handle_event(Event::WindowServerFocusChanged(old_tab, space, None));
+        if discovered {
+            // A tab behind another is ordered out.
+            let wsid = reactor.test_window_server_id(new_tab);
+            reactor.handle_event(Event::WindowServerHidden(wsid));
+        }
         let (raise_tx, mut raise_rx) = actor::channel();
         reactor.focus_plans = Some(raise_tx);
 
@@ -11546,6 +11556,94 @@ fn native_tab_departure_keeps_recovery_without_a_native_successor() {
             )),
             "{successor_state} native focus must not suppress recovery: {raises:?}"
         );
+    }
+}
+
+#[test]
+fn closing_a_tile_focuses_the_one_that_takes_its_place() {
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    for mode in [LayoutMode::MasterStack, LayoutMode::Stack] {
+        // Whether macOS focuses another tile of the app before Rift hears of the close.
+        for case in ["closed first", "focused first", "invalidated first"] {
+            for closed_index in [0, 2, 5] {
+                let (mut apps, mut reactor) = test_context();
+                apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(6));
+                reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+                    workspace: None,
+                    mode,
+                });
+                apps.simulate_until_quiet(&mut reactor);
+                reactor.handle_event(Event::ApplicationGloballyActivated(1));
+                let tiles = test_layout(&mut reactor, space, screen);
+                let mut tiles: Vec<_> = tiles.into_iter().map(|(wid, _)| wid).collect();
+                let mut focused = tiles[closed_index];
+                reactor.handle_event(Event::WindowServerFocusChanged(focused, space, None));
+                let (focus_tx, mut focus_rx) = actor::channel();
+                reactor.focus_plans = Some(focus_tx);
+
+                // Closing quickly walks through the tiles.
+                while tiles.len() > 1 {
+                    let index = tiles.iter().position(|&wid| wid == focused).unwrap();
+                    let closed = tiles.remove(index);
+                    let native = *tiles.last().unwrap();
+                    let expected = *tiles.get(index).unwrap_or(&native);
+                    let wsid = reactor.test_window_server_id(closed);
+                    let native_wsid = reactor.test_window_server_id(native).as_u32();
+                    reactor.native_focus_for_removal = Some(WindowId::new(1, native_wsid));
+                    let macos_focus = || Event::WindowServerFocusChanged(native, space, None);
+                    if case == "invalidated first" {
+                        reactor.handle_event(Event::WindowInvalidated(
+                            closed,
+                            super::WindowInvalidationSource::AxDestroyedNotification,
+                        ));
+                    }
+                    if case != "closed first" {
+                        reactor.handle_event(macos_focus());
+                    }
+                    reactor.handle_event(Event::WindowClosed(wsid));
+                    reactor.handle_event(macos_focus());
+                    reactor.handle_event(Event::ApplicationMainWindowChanged(
+                        1,
+                        Some(native),
+                        Quiet::No,
+                    ));
+
+                    let plans = std::iter::from_fn(|| focus_rx.try_recv().ok());
+                    let focuses: Vec<_> =
+                        plans.filter_map(|(_, plan)| Some(plan.focus_window?.0)).collect();
+                    let context = format!("{mode:?}, {case}, {closed_index}, {tiles:?}");
+                    assert_eq!(focuses, [expected], "{context}");
+                    let engine = &mut reactor.layout_manager.layout_engine;
+                    assert_eq!(engine.focused_window(), Some(expected), "{context}");
+                    assert_eq!(engine.selected_window(space), Some(expected), "{context}");
+                    focused = expected;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn minimizing_a_tile_keeps_the_focus_macos_chose() {
+    let (minimized, native) = (WindowId::new(1, 1), WindowId::new(1, 3));
+    for focus_first in [false, true] {
+        let (mut apps, mut reactor) = test_context();
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(3));
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        reactor.handle_event(Event::WindowServerFocusChanged(minimized, space, None));
+        let mut events = vec![
+            Event::WindowMinimized(minimized),
+            Event::WindowServerFocusChanged(native, space, None),
+        ];
+        if focus_first {
+            events.reverse();
+        }
+        reactor.handle_events(events);
+        let engine = &reactor.layout_manager.layout_engine;
+        assert_eq!(engine.focused_window(), Some(native), "focus first: {focus_first}");
     }
 }
 
@@ -13004,6 +13102,10 @@ fn stack_tabs_follow_focus_without_arranging_windows() {
     reactor.channels.stack_line_tx = Some(tx);
     let first = WindowId::new(1, 1);
     let second = WindowId::new(1, 2);
+    for window in [first, second] {
+        let wsid = reactor.test_window_server_id(window);
+        window_server::set_window_ordered_in_override(wsid, Some(true));
+    }
     for window in [second, first, first] {
         reactor.handle_event(Event::WindowServerFocusChanged(window, space, None));
         let (_, stack_line::Event::GroupsUpdated { groups, .. }) =
@@ -13065,6 +13167,10 @@ fn stack_tabs_publish_in_on_screen_order_and_follow_focus() {
             let origin = reactor.windows.window(window).unwrap().frame_monotonic.origin;
             if horizontal { origin.x } else { origin.y }
         };
+        for idx in 1..=3 {
+            let wsid = reactor.test_window_server_id(WindowId::new(1, idx));
+            window_server::set_window_ordered_in_override(wsid, Some(true));
+        }
         for idx in [3, 1, 2] {
             let focused = WindowId::new(1, idx);
             reactor.handle_event(Event::WindowServerFocusChanged(focused, SpaceId::new(1), None));

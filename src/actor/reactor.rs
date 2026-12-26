@@ -1793,6 +1793,18 @@ impl Reactor {
                         self.refocus_state = RefocusState::Pending(reported_space, Some(float));
                         return Ok(());
                     }
+                    // The same for a tile: its removal, still to come, picks the next one.
+                    if let Some(closed) = previous_native_focus
+                        && closed != window
+                        && closed.pid == window.pid
+                        && engine.space_with_layout_member(closed) == Some(reported_space)
+                        && self.windows.window(closed).is_some_and(|w| !w.info.is_minimized)
+                        && !self.window_in_non_active_workspace(reported_space, closed)
+                        && self.is_ordered_out(closed)
+                        && self.has_own_place(reported_space, window)
+                    {
+                        return Ok(());
+                    }
                 }
                 if self.layout_manager.layout_engine.focused_window() == Some(window) {
                     changes.space(reported_space).tabs_changed = true;
@@ -1979,11 +1991,17 @@ impl Reactor {
                 {
                     self.main_window_tracker.frontmost_since = None;
                 }
+                let was_focused = self.layout_manager.layout_engine.focused_window() == Some(wid);
                 self.observe_window_minimization(
                     changes,
                     wid,
                     matches!(event, Event::WindowMinimized(_)),
                 );
+                // Until now the window could pass for a closed one, whose removal picks the next.
+                if was_focused && matches!(event, Event::WindowMinimized(_)) {
+                    let main = self.main_window();
+                    self.reconcile_observed_focus(changes, main);
+                }
                 return Ok(());
             }
             Event::WindowFrameWriteFailed(wid, txid) => {
@@ -6103,6 +6121,14 @@ impl Reactor {
             && self.best_space_for_window_id(wid) == Some(space)
     }
 
+    /// Whether `window` is already shown on the active workspace, unlike a native tab about to
+    /// replace another.
+    fn has_own_place(&self, space: SpaceId, window: WindowId) -> bool {
+        self.windows.is_visible_admitted(window)
+            && self.is_workspace_focus_candidate(space, window)
+            && self.layout_manager.layout_engine.space_with_window(window) == Some(space)
+    }
+
     fn request_refocus_if_hidden(&mut self, space: SpaceId, window_id: WindowId) {
         // Membership refreshes also observe unfocused windows on inactive
         // workspaces. Only hidden focus needs a replacement; otherwise this
@@ -6173,7 +6199,10 @@ impl Reactor {
                     .windows
                     .tracked_window_id(WindowServerId::new(native.idx.get()))
                     .unwrap_or(native);
-                if successor != wid && !self.window_in_non_active_workspace(space, successor) {
+                if successor != wid
+                    && !self.window_in_non_active_workspace(space, successor)
+                    && !self.has_own_place(space, successor)
+                {
                     if !self.windows.contains_window(successor) {
                         self.request_window_inventory(successor.pid);
                     }
