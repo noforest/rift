@@ -53,6 +53,8 @@ pub struct WindowRecord {
     visibility: WindowVisibility,
     // AX invalidation retains ownership until fresh AX evidence or confirmed retirement.
     ax_invalidated: bool,
+    /// Ordered out after its AX identity was invalidated: its app closed it.
+    closed: bool,
     pending_transfer: Option<PendingWindowTransfer>,
     rule_floating: bool,
     rule_suppresses_ffm: bool,
@@ -378,9 +380,15 @@ impl WindowStore {
     }
 
     pub(crate) fn invalidate_ax_identity(&mut self, wid: WindowId) -> bool {
-        self.windows
-            .get_mut(&wid)
-            .is_some_and(|record| !std::mem::replace(&mut record.ax_invalidated, true))
+        self.windows.get_mut(&wid).is_some_and(|record| {
+            let changed = !std::mem::replace(&mut record.ax_invalidated, true);
+            record.closed &= !changed;
+            changed
+        })
+    }
+
+    pub(crate) fn was_closed(&self, wid: WindowId) -> bool {
+        self.record(wid).is_some_and(|record| record.ax_invalidated && record.closed)
     }
 
     /// Only a fresh AX observation validates an invalidated identity.
@@ -596,6 +604,12 @@ impl WindowStore {
     ) -> Option<i32> {
         if !self.set_native_visibility(wsid, visible) {
             return None;
+        }
+        if !visible
+            && let Some(wid) = self.tracked_window_id(wsid)
+            && let Some(record) = self.windows.get_mut(&wid)
+        {
+            record.closed = record.ax_invalidated;
         }
         self.tracked_window_id(wsid)
             .map(|wid| wid.pid)

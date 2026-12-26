@@ -1913,6 +1913,7 @@ impl Reactor {
             }
             Event::WindowCreated(wid, mut window, ws_info, _) => {
                 self.replace_native_tab(wid, &mut window);
+                self.forget_closed_window(changes, wid, &window);
                 self.observe_created_window(changes, wid, window, ws_info);
                 self.reconcile_observed_focus(changes, raised_window);
                 return Ok(());
@@ -4579,6 +4580,7 @@ impl Reactor {
         let mut new_window_ids = Vec::new();
         let mut resumed = HashSet::default();
         for (wid, info) in new {
+            self.forget_closed_window(changes, wid, &info);
             if let Some(id) = info.sys_id
                 && let Some(space) =
                     native_spaces[&id].or_else(|| self.best_space_for_frame(&info.frame))

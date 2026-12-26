@@ -166,6 +166,26 @@ impl Reactor {
         }
     }
 
+    /// Closing a window on a visible workspace retires it. One closed on a hidden workspace is
+    /// kept, in case it is only locked away, so it must be forgotten when its app reopens it.
+    pub(super) fn forget_closed_window(
+        &mut self,
+        changes: &mut Changes,
+        wid: WindowId,
+        info: &WindowInfo,
+    ) {
+        if self.windows.was_closed(wid)
+            && self.hidden_assigned_space_for_window_id(wid).is_some()
+            // Tabs are closed and reopened by their group, wherever it is.
+            && !info.has_native_tabs
+            && self.windows.native_fullscreen_record_for_window(wid).is_none()
+            && !self.windows.is_claimed(wid)
+            && info.sys_id.is_some_and(window_server::window_is_ordered_in)
+        {
+            self.retire_window(changes, wid);
+        }
+    }
+
     pub(super) fn retire_app_windows(&mut self, changes: &mut Changes, pid: pid_t) {
         let windows: Vec<_> = self.windows.window_ids_for_pid(pid).collect();
         for &wid in &windows {
