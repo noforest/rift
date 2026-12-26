@@ -450,6 +450,8 @@ fn menu_bar_indicators_have_distinct_defaults_and_persist_overrides() {
     assert!(!settings.show_fullscreen_indicator);
     assert!(settings.workspace_symbols.is_empty());
     assert_eq!(settings.text_indicator_style, TextIndicatorStyle::Plain);
+    assert_eq!(settings.urgent_style, UrgentStyle::Fill);
+    assert_eq!(settings.urgent_color, UrgentColor::Orange);
 
     document
         .update(|source| {

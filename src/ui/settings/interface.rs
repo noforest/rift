@@ -338,11 +338,18 @@ pub(super) fn menu_bar(ui: Ui, model: &Rc<Model>) -> Page {
         let settings = &s.settings.ui.menu_bar;
         settings.enabled && settings.display_style == WorkspaceDisplayStyle::Text
     });
+    let [urgent_style, urgent_color] = ["urgent_style", "urgent_color"].map(|key| {
+        let row = f.field(key, |s| &s.settings.ui.menu_bar, |s| &mut s.settings.ui.menu_bar);
+        f.enabled(&row, workspace_filters_enabled);
+        row
+    });
     let appearance = Section::new(&ui, "Appearance")
         .row(style)
         .row(fullscreen)
         .row(layout_symbol)
-        .row(text_indicator_style);
+        .row(text_indicator_style)
+        .row(urgent_style)
+        .row(urgent_color);
     let message = Rc::new(ValidationMessage::new(&ui));
     let error = Rc::downgrade(&message);
     let weak_model = f.model.clone();

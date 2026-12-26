@@ -1088,6 +1088,32 @@ pub enum TextIndicatorStyle {
     Badge,
 }
 
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy, Default, ConfigEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum UrgentStyle {
+    #[default]
+    Fill,
+    Dot,
+    #[setting(label = "Thick border")]
+    Border,
+    Outline,
+    Underline,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy, Default, ConfigEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum UrgentColor {
+    #[default]
+    Orange,
+    Red,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    Accent,
+    Monochrome,
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, ConfigSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MenuBarSettings {
@@ -1127,6 +1153,14 @@ pub struct MenuBarSettings {
     /// Show the current workspace label or symbol plain or inside a rounded badge in Text style.
     #[setting(label = "Text indicator appearance", choices)]
     pub text_indicator_style: TextIndicatorStyle,
+    #[serde(default)]
+    /// Mark a hidden workspace whose app asks for attention. Not shown in Text style.
+    #[setting(label = "Urgent workspace style", choices)]
+    pub urgent_style: UrgentStyle,
+    #[serde(default)]
+    /// System color of the urgent mark. A monochrome fill looks like the active workspace.
+    #[setting(label = "Urgent workspace color", choices)]
+    pub urgent_color: UrgentColor,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     /// In text style, replace the current workspace name with an SF Symbol.
     /// Keys are exact workspace names. Missing or unavailable symbols use text.
@@ -1165,6 +1199,8 @@ impl Default for MenuBarSettings {
             active_label: ActiveWorkspaceLabel::default(),
             display_style: WorkspaceDisplayStyle::default(),
             text_indicator_style: TextIndicatorStyle::default(),
+            urgent_style: UrgentStyle::default(),
+            urgent_color: UrgentColor::default(),
             workspace_symbols: BTreeMap::new(),
             show_fullscreen_indicator: false,
             layout_folder: default_layout_folder(),

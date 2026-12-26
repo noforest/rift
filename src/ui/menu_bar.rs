@@ -43,7 +43,7 @@ use crate::actor::reactor::{
 use crate::actor::wm_controller::{WmCmd, WmCommand};
 use crate::common::config::{
     ActiveWorkspaceLabel, LayoutMode, MenuBarDisplayMode, MenuBarSettings, TextIndicatorStyle,
-    WorkspaceDisplayStyle, WorkspaceSelector, restore_file,
+    UrgentColor, UrgentStyle, WorkspaceDisplayStyle, WorkspaceSelector, restore_file,
 };
 use crate::layout_engine::{LayoutCommand, LayoutEngine, RestoreScope, RestoreSource};
 use crate::sys::hotkey::{Hotkey, KeyCode, Modifiers};
@@ -58,7 +58,6 @@ const SEPARATOR_BOTTOM_PADDING: f64 = 3.0;
 // Compact point-space geometry: single digits stay square, longer labels expand.
 const LABEL_HEIGHT: f64 = 16.0;
 const LABEL_SPACING: f64 = 3.0;
-const LABEL_BORDER_WIDTH: f64 = 1.0;
 const LABEL_CORNER_RADIUS: f64 = 2.0;
 const LABEL_PADDING: f64 = 3.0;
 const CORNER_RADIUS: f64 = 3.0;
@@ -754,6 +753,7 @@ struct MenuIconLayout {
 struct WorkspaceRenderData {
     bg_rect: CGRect,
     fill_alpha: f64,
+    urgent: Option<(UrgentStyle, UrgentColor)>,
     windows: Vec<CGRect>,
     label_line: Option<CachedTextLine>,
     fullscreen_brackets: bool,
@@ -766,6 +766,7 @@ struct WorkspaceRenderInput<'a> {
     label: Cow<'a, str>,
     fullscreen_brackets: bool,
     show_windows: bool,
+    urgent: Option<(UrgentStyle, UrgentColor)>,
 }
 
 fn render_inputs<'a>(
@@ -804,6 +805,8 @@ fn render_inputs<'a>(
                         && settings.show_fullscreen_indicator
                         && workspace.has_fullscreen,
                     show_windows,
+                    urgent: (workspace.is_urgent && !workspace.is_active)
+                        .then_some((settings.urgent_style, settings.urgent_color)),
                 })
         })
         .collect()
@@ -823,7 +826,7 @@ struct WorkspaceRenderKey {
     fullscreen_brackets: bool,
     show_windows: bool,
     is_active: bool,
-    is_urgent: bool,
+    urgent: Option<(UrgentStyle, UrgentColor)>,
     window_count: usize,
     window_frames: Vec<[u64; 4]>,
 }
@@ -840,7 +843,7 @@ impl MenuIconRenderKey {
                 fullscreen_brackets: input.fullscreen_brackets,
                 show_windows: input.show_windows,
                 is_active: input.workspace.is_active,
-                is_urgent: input.workspace.is_urgent,
+                urgent: input.urgent,
                 window_count: input
                     .show_windows
                     .then_some(input.workspace.window_count)
@@ -879,7 +882,7 @@ impl MenuIconRenderKey {
                     && key.fullscreen_brackets == input.fullscreen_brackets
                     && key.show_windows == input.show_windows
                     && key.is_active == input.workspace.is_active
-                    && key.is_urgent == input.workspace.is_urgent
+                    && key.urgent == input.urgent
                     && (!input.show_windows || key.window_count == input.workspace.window_count)
                     && (!input.show_windows
                         || (key.window_frames.len() == input.workspace.windows.len()
@@ -1899,8 +1902,9 @@ mod layout_library_tests {
             let mut urgent = self::displays();
             urgent[0].workspaces[1].is_urgent = true;
             let urgent = build_layout(&render_inputs(&urgent, &settings), &attrs);
-            let fill = urgent.workspaces[1].fill_alpha;
-            assert!(fill > cells[1].fill_alpha && fill < 1.0);
+            assert_eq!(urgent.workspaces[1].fill_alpha, 1.0);
+            assert!(urgent.workspaces[1].urgent.is_some());
+            assert_eq!(urgent.size.width, layout.size.width);
             let spacing = if display_style == WorkspaceDisplayStyle::Label {
                 LABEL_SPACING
             } else {
@@ -2038,6 +2042,19 @@ mod layout_library_tests {
         changed = base.clone();
         changed[0].workspaces[1].is_urgent = true;
         assert!(!key.matches_inputs(&render_inputs(&changed, &settings)));
+        let key_urgent = MenuIconRenderKey::from_inputs(&render_inputs(&changed, &settings));
+        for restyled in [
+            MenuBarSettings {
+                urgent_style: UrgentStyle::Dot,
+                ..settings.clone()
+            },
+            MenuBarSettings {
+                urgent_color: UrgentColor::Red,
+                ..settings.clone()
+            },
+        ] {
+            assert!(!key_urgent.matches_inputs(&render_inputs(&changed, &restyled)));
+        }
         changed = base.clone();
         changed.reverse();
         assert!(!key.matches_inputs(&render_inputs(&changed, &settings)));
@@ -2063,6 +2080,7 @@ mod layout_library_tests {
             label: Cow::Borrowed("1"),
             fullscreen_brackets: false,
             show_windows: false,
+            urgent: None,
         }]);
 
         assert!(key.matches_inputs(&[WorkspaceRenderInput {
@@ -2072,6 +2090,7 @@ mod layout_library_tests {
             label: Cow::Borrowed("1"),
             fullscreen_brackets: false,
             show_windows: false,
+            urgent: None,
         }]));
 
         workspace.is_active = false;
@@ -2082,6 +2101,7 @@ mod layout_library_tests {
             label: Cow::Borrowed("1"),
             fullscreen_brackets: false,
             show_windows: false,
+            urgent: None,
         }]));
     }
 }
@@ -2186,7 +2206,7 @@ impl MenuBarPreview {
             name: name.into(),
             layout_mode: "bsp".into(),
             is_active: i == 1,
-            is_urgent: false,
+            is_urgent: i == 2,
             window_count: windows.len(),
             windows,
             has_fullscreen: name == "Reading",
@@ -2366,20 +2386,11 @@ fn build_layout(
         };
         width += cell_width + if input.fullscreen_brackets { 4.0 } else { 0.0 };
 
-        let fill_alpha = if input.show_windows {
-            if workspace.is_active {
-                1.0
-            } else if workspace.is_urgent {
-                0.7
-            } else if workspace.window_count > 0 {
-                0.45
-            } else {
-                0.0
-            }
-        } else if workspace.is_active {
+        let urgent_fill = matches!(input.urgent, Some((UrgentStyle::Fill, _)));
+        let fill_alpha = if workspace.is_active || urgent_fill {
             1.0
-        } else if workspace.is_urgent {
-            0.35
+        } else if input.show_windows && workspace.window_count > 0 {
+            0.45
         } else {
             0.0
         };
@@ -2411,6 +2422,7 @@ fn build_layout(
         workspaces.push(WorkspaceRenderData {
             bg_rect,
             fill_alpha,
+            urgent: input.urgent,
             windows,
             label_line,
             fullscreen_brackets: input.fullscreen_brackets,
@@ -2466,6 +2478,7 @@ fn add_layout_symbol(layout: &mut MenuIconLayout, symbol: Option<LayoutSymbol>) 
     layout.workspaces.push(WorkspaceRenderData {
         bg_rect: CGRect::new(CGPoint::new(x, 0.0), size),
         fill_alpha: 0.0,
+        urgent: None,
         windows,
         label_line: Some(line),
         fullscreen_brackets: false,
@@ -2486,6 +2499,40 @@ fn add_rounded_rect(ctx: &CGContext, x: f64, y: f64, w: f64, h: f64, r: f64) {
     CGContext::add_line_to_point(ctx, x, y + h - r);
     CGContext::add_arc_to_point(ctx, x, y + h, x + r, y + h, r);
     CGContext::close_path(ctx);
+}
+
+/// System colors adapt to the menu bar's appearance and to Increase Contrast.
+fn urgent_color(color: UrgentColor) -> Retained<NSColor> {
+    match color {
+        UrgentColor::Orange => NSColor::systemOrangeColor(),
+        UrgentColor::Red => NSColor::systemRedColor(),
+        UrgentColor::Yellow => NSColor::systemYellowColor(),
+        UrgentColor::Green => NSColor::systemGreenColor(),
+        UrgentColor::Blue => NSColor::systemBlueColor(),
+        UrgentColor::Purple => NSColor::systemPurpleColor(),
+        UrgentColor::Accent => NSColor::controlAccentColor(),
+        UrgentColor::Monochrome => NSColor::labelColor(),
+    }
+}
+
+/// Draw a dot or an underline over a cell, cut out of what lies beneath.
+fn draw_urgent_mark(cg: &CGContext, cell: CGRect, style: UrgentStyle, color: &NSColor) {
+    let (x, y, w, h) = match style {
+        UrgentStyle::Dot => (cell.size.width - 5.5, cell.size.height - 5.5, 5.5, 5.5),
+        UrgentStyle::Underline => (0.0, 0.0, cell.size.width, 3.0),
+        _ => return,
+    };
+    let path = || add_rounded_rect(cg, cell.origin.x + x, cell.origin.y + y, w, h, h / 2.0);
+    CGContext::save_g_state(Some(cg));
+    CGContext::set_blend_mode(Some(cg), CGBlendMode::DestinationOut);
+    CGContext::set_rgb_stroke_color(Some(cg), 1.0, 1.0, 1.0, 1.0);
+    CGContext::set_line_width(Some(cg), 2.0);
+    path();
+    CGContext::stroke_path(Some(cg));
+    CGContext::restore_g_state(Some(cg));
+    color.setFill();
+    path();
+    CGContext::fill_path(Some(cg));
 }
 
 fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear_background: bool) {
@@ -2511,31 +2558,27 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
     let y_offset = (bounds.size.height - layout.size.height) / 2.0;
     // Resolve dynamic AppKit color at draw time, under the view's effective appearance.
     let foreground = NSColor::labelColor();
-    foreground.setStroke();
-    CGContext::set_line_width(Some(cg), BORDER_WIDTH);
 
     for workspace in layout.workspaces.iter() {
         let is_label = workspace.label_line.is_some();
+        let urgent = workspace.urgent.map(|(style, color)| (style, urgent_color(color)));
+        let (border, foreground, stroke) = match &urgent {
+            Some((UrgentStyle::Border, color)) => (2.5, &foreground, color),
+            Some((UrgentStyle::Outline, color)) => (1.5, color, color),
+            Some((UrgentStyle::Fill, color)) => (BORDER_WIDTH, color, color),
+            _ => (BORDER_WIDTH, &foreground, &foreground),
+        };
         let corner_radius = if is_label {
             LABEL_CORNER_RADIUS
         } else {
             CORNER_RADIUS
         };
-        CGContext::set_line_width(
-            Some(cg),
-            if is_label {
-                LABEL_BORDER_WIDTH
-            } else {
-                BORDER_WIDTH
-            },
-        );
+        CGContext::set_line_width(Some(cg), border);
+        stroke.setStroke();
         if is_label {
-            foreground.setStroke();
             unsafe {
                 CGContext::begin_transparency_layer(Some(cg), None);
             }
-        } else {
-            foreground.setStroke();
         }
         let rect = workspace.bg_rect;
         let bg_y = rect.origin.y + y_offset;
@@ -2559,11 +2602,8 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
         // SwiftUI's strokeBorder is entirely inside the cell; an active
         // label is a solid shape without an additional outline.
         if !is_label || workspace.fill_alpha < 1.0 {
-            let inset = if is_label {
-                LABEL_BORDER_WIDTH / 2.0
-            } else {
-                0.0
-            };
+            // Layout cells are already inset by half a normal border.
+            let inset = (border - if is_label { 0.0 } else { BORDER_WIDTH }) / 2.0;
             add_rounded_rect(
                 cg,
                 rect.origin.x + inset,
@@ -2642,6 +2682,10 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
             let line_ref: &CTLine = label_line.line.as_ref();
             unsafe { line_ref.draw(cg) };
             CGContext::restore_g_state(Some(cg));
+        }
+        if let Some((style, color)) = &urgent {
+            let cell = CGRect::new(CGPoint::new(rect.origin.x, bg_y), rect.size);
+            draw_urgent_mark(cg, cell, *style, color);
         }
         if is_label {
             CGContext::end_transparency_layer(Some(cg));

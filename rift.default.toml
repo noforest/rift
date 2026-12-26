@@ -254,6 +254,10 @@ active_label = "index"
 display_style = "layout"
 # show the current workspace in Text style as "plain" or "badge"
 # text_indicator_style = "plain"
+# mark a hidden workspace asking for attention: "fill", "dot", "border", "outline" or "underline"
+# urgent_style = "fill"
+# "orange", "red", "yellow", "green", "blue", "purple", "accent" or "monochrome"
+# urgent_color = "orange"
 # add brackets (e.g. "[2]") around fullscreen workspace indicators
 show_fullscreen_indicator = false
 # .ron files in this folder appear under Layout Files in the menu bar
