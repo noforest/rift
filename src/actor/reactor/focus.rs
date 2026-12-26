@@ -639,6 +639,33 @@ impl Reactor {
         );
     }
 
+    /// Have `plan` bring all floats in front in their order, and the tile it focuses below them
+    /// if `raise_tile`.
+    pub(super) fn plan_floats_in_front(
+        &mut self,
+        plan: &mut FocusPlan,
+        space: SpaceId,
+        raise_tile: bool,
+    ) {
+        let Some((window, _)) = plan.focus_window else { return };
+        let mut order: Vec<_> = self.floats(space).collect();
+        if order.is_empty() {
+            return;
+        }
+        order.reverse();
+        self.focus.restack = order.clone();
+        // Focusing a window for nothing would make some apps raise it again.
+        let focused = self.focus.pending().is_none() && self.main_window() == Some(window);
+        if focused && !order.iter().any(|&float| float != window && float.pid == window.pid) {
+            plan.focus_window = None;
+        }
+        if raise_tile && !order.contains(&window) {
+            order.insert(0, window);
+        }
+        plan.raise_windows = order.chunk_by(|a, b| a.pid == b.pid).map(<[_]>::to_vec).collect();
+        plan.in_place = true;
+    }
+
     /// Whether raising `window` would cover another window, or put a tile above a float.
     fn is_behind_another(&self, window: WindowId, space: SpaceId) -> bool {
         let engine = &self.layout_manager.layout_engine;

@@ -658,8 +658,20 @@ impl LayoutEngine {
 
         if current_mode == LayoutMode::Floating || mode == LayoutMode::Floating {
             for &wid in &window_order {
-                self.floating.remove_floating(wid);
                 self.floating_positions.remove_window(wid);
+                if mode == LayoutMode::Floating {
+                    self.floating.set_aside(wid);
+                } else if self.floating.floats_outside_layout(wid) {
+                    // It stays where it is.
+                    if let LayoutSystemKind::Floating(system) =
+                        &self.workspaces[workspace_id].layout_system
+                        && let Some(frame) = system.frame(wid)
+                    {
+                        self.floating_positions.store(workspace_id, wid, frame);
+                    }
+                    self.floating.add_floating(wid);
+                    self.floating.add_active(space, wid.pid, wid);
+                }
             }
         }
         window_order.retain(|wid| !self.floating.is_floating(*wid));
@@ -1687,7 +1699,7 @@ impl LayoutEngine {
             self.workspaces[assigned_workspace].layout_system,
             LayoutSystemKind::Floating(_)
         ) {
-            self.floating.remove_floating(wid);
+            self.floating.set_aside(wid);
         }
         let should_be_floating = self.floating.is_floating(wid);
         let resumed = self.workspaces[assigned_workspace]
@@ -2179,7 +2191,7 @@ impl LayoutEngine {
                     self.workspaces[target_workspace].layout_system,
                     LayoutSystemKind::Floating(_)
                 ) {
-                    self.floating.remove_floating(wid);
+                    self.floating.set_aside(wid);
                 }
                 let should_float = self.floating.is_floating(wid);
                 let relocated = source_workspace
@@ -3863,9 +3875,9 @@ impl LayoutEngine {
         window: WindowId,
         policy: WindowRelocation,
     ) -> bool {
-        let Some(source_workspace) = self.workspaces.workspaces.get(source) else {
+        if !self.workspaces.workspaces.contains_key(source) {
             return false;
-        };
+        }
         let Some(target_workspace) = self.workspaces.workspaces.get(destination) else {
             return false;
         };
@@ -3880,8 +3892,6 @@ impl LayoutEngine {
             return false;
         }
 
-        let source_floating_layout =
-            matches!(source_workspace.layout_system, LayoutSystemKind::Floating(_));
         let target_floating_layout =
             matches!(target_workspace.layout_system, LayoutSystemKind::Floating(_));
         let directional = match policy {
@@ -3891,9 +3901,10 @@ impl LayoutEngine {
         let preserve_floating = observed || matches!(policy, WindowRelocation::Drop(_));
         let was_floating = if preserve_floating {
             self.is_window_floating(window)
-        } else {
+        } else if directional.is_some() {
             self.floating.is_floating(window)
-                && (directional.is_some() || !(source_floating_layout || target_floating_layout))
+        } else {
+            self.floating.floats_outside_layout(window) && !target_floating_layout
         };
         let target_layout = self.workspaces.active_layout(space, destination);
         if (directional.is_some() && target_layout.is_none())
@@ -3924,6 +3935,8 @@ impl LayoutEngine {
                     }
                     self.workspaces[destination].layout_system.update(WindowChange::Remove(window));
                 }
+            } else if target_floating_layout {
+                self.floating.set_aside(window);
             } else {
                 self.floating.remove_floating(window);
             }

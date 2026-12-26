@@ -13,6 +13,9 @@ pub(crate) enum FloatingFullscreenKind {
 #[derive(Serialize, Deserialize, Default)]
 pub(crate) struct FloatingManager {
     floating_windows: BTreeSet<WindowId>,
+    /// Windows of the floating layout, where all float, that float in the other layouts too.
+    #[serde(skip)]
+    set_aside: HashSet<WindowId>,
     #[serde(skip)]
     active_floating_windows: HashMap<SpaceId, HashMap<pid_t, HashSet<WindowId>>>,
     last_floating_focus: Option<WindowId>,
@@ -46,11 +49,26 @@ impl FloatingManager {
     }
 
     pub(crate) fn add_floating(&mut self, window_id: WindowId) {
+        self.set_aside.remove(&window_id);
         self.floating_windows.insert(window_id);
+    }
+
+    /// The floating layout takes over `window_id`, which floats again once it leaves that layout.
+    pub(crate) fn set_aside(&mut self, window_id: WindowId) {
+        if self.floats_outside_layout(window_id) {
+            self.remove_floating(window_id);
+            self.set_aside.insert(window_id);
+        }
+    }
+
+    /// Whether `window_id` floats in the layouts that tile the others.
+    pub(crate) fn floats_outside_layout(&self, window_id: WindowId) -> bool {
+        self.is_floating(window_id) || self.set_aside.contains(&window_id)
     }
 
     pub(crate) fn remove_floating(&mut self, window_id: WindowId) {
         self.floating_windows.remove(&window_id);
+        self.set_aside.remove(&window_id);
         self.fullscreen_windows.remove(&window_id);
         self.remove_active_entries(window_id);
         if self.last_floating_focus == Some(window_id) {
@@ -115,6 +133,12 @@ impl FloatingManager {
             self.floating_windows.insert(to);
         }
 
+        let was_aside = self.set_aside.remove(&from);
+        self.set_aside.remove(&to);
+        if was_aside {
+            self.set_aside.insert(to);
+        }
+
         let fullscreen = self.fullscreen_windows.remove(&from);
         self.fullscreen_windows.remove(&to);
         if let Some(k) = fullscreen {
@@ -163,6 +187,7 @@ impl FloatingManager {
 
     pub(crate) fn remove_all_for_pid(&mut self, pid: pid_t) {
         let _ = self.floating_windows.remove_all_for_pid(pid);
+        self.set_aside.retain(|w| w.pid != pid);
 
         self.fullscreen_windows.retain(|w, _| w.pid != pid);
 

@@ -65,10 +65,15 @@ impl Reactor {
             _ => command_space,
         };
         let workspace_layout = matches!(cmd, LayoutCommand::SetWorkspaceLayout { .. });
-        let to_floating_layout = matches!(
-            cmd,
-            LayoutCommand::SetWorkspaceLayout { mode: LayoutMode::Floating, .. }
-        );
+        let from_floating_layout = workspace_layout
+            && command_space.is_some_and(|space| {
+                self.layout_manager.layout_engine.active_layout_mode_at(space)
+                    == LayoutMode::Floating
+            });
+        let new_layout = match cmd {
+            LayoutCommand::SetWorkspaceLayout { mode, .. } => Some(mode),
+            _ => None,
+        };
         let workspace_create = matches!(cmd, LayoutCommand::CreateWorkspace);
         info!(?cmd);
         let moves_workspace_membership = matches!(cmd, LayoutCommand::MoveWindowToWorkspace { .. });
@@ -283,9 +288,17 @@ impl Reactor {
             self.refocus_state = RefocusState::Pending(space, next_float.flatten());
         }
         self.reconcile_layout_response(changes, response, fallback);
-        if to_floating_layout && let Some(plan) = &mut changes.focus {
+        if new_layout == Some(LayoutMode::Floating)
+            && let Some(plan) = &mut changes.focus
+        {
             // Its windows overlap: only the user reorders them.
             plan.in_place = true;
+        } else if from_floating_layout
+            && let Some(space) = command_space
+            && let Some(plan) = &mut changes.focus
+        {
+            // Tiles could be in front of the floats there.
+            self.plan_floats_in_front(plan, space, new_layout == Some(LayoutMode::Stack));
         }
         if is_move_node {
             changes.post_arrange_mouse_warp = post_arrange_mouse_warp;

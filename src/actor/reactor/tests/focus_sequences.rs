@@ -2,7 +2,7 @@
 //! report late and in any order, then checks what the user sees: focus, order, places.
 //! `RIFT_SEQUENCES=<seeds>` plays more of them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use test_log::test;
@@ -95,6 +95,10 @@ struct Sim {
     raising: Option<WindowId>,
     raised: Option<WindowId>,
     workspace: BTreeMap<WindowId, usize>,
+    /// Whether each window floats when its workspace tiles the others.
+    floating: BTreeMap<WindowId, bool>,
+    /// Windows a rule floats: made tiled by hand, they can float again when it is applied again.
+    ruled: BTreeSet<WindowId>,
     active: usize,
     left: BTreeMap<usize, Left>,
     settled: bool,
@@ -143,6 +147,8 @@ impl Sim {
             raising: None,
             raised: None,
             workspace: BTreeMap::new(),
+            floating: BTreeMap::new(),
+            ruled: BTreeSet::new(),
             active: 0,
             left: BTreeMap::new(),
             settled: true,
@@ -419,6 +425,10 @@ impl Sim {
         window_server::set_window_ordered_in_override(id, Some(true));
         self.frames.windows.insert(window, TestWindowState { frame, ..Default::default() });
         self.workspace.insert(window, self.active);
+        self.floating.insert(window, floating);
+        if floating {
+            self.ruled.insert(window);
+        }
         // Before the app reports it, or the made-up owner in tests would refuse the window.
         window_server_appeared(&mut self.reactor, id, SpaceId::new(1), SpaceEventKind::User);
         if new {
@@ -507,6 +517,11 @@ impl Sim {
                 target = self.reactor.layout_manager.layout_engine.focused_window();
             }
             ToggleFloat => {
+                let engine = &self.reactor.layout_manager.layout_engine;
+                if engine.active_layout_mode_at(SpaceId::new(1)) != LayoutMode::Floating {
+                    let window = focused.unwrap();
+                    self.floating.insert(window, !self.floats(window));
+                }
                 self.command(LayoutCommand::ToggleWindowFloating);
                 target = focused;
             }
@@ -618,6 +633,14 @@ impl Sim {
                 return Err(format!("R4 {window:?} visible: {visible}, {:?}", self.frame(window)));
             }
         }
+        let floating_layout = engine.active_layout_mode_at(space) == LayoutMode::Floating;
+        for &window in &shown {
+            let floats = self.floats(window);
+            let expected = floating_layout || self.floating[&window];
+            if floats != expected && !(floats && self.ruled.contains(&window)) {
+                return Err(format!("R7 {window:?} floats: {floats}"));
+            }
+        }
         if !shown.is_empty() {
             let (rift, main) = (engine.focused_window(), self.reactor.main_window());
             let right = target.map_or_else(
@@ -635,7 +658,6 @@ impl Sim {
         if self.raised.is_some() && !(settled && matches!(action, Hover(_))) {
             return Ok(());
         }
-        let floating_layout = engine.active_layout_mode_at(space) == LayoutMode::Floating;
         let chosen = match action {
             // Every window floats there already: the command does nothing.
             ToggleFloat if floating_layout => None,
@@ -672,9 +694,11 @@ impl Sim {
             _ if !settled => return Ok(()),
             _ => before,
         };
-        // A new tile puts the floats back above every tile, even one clicked over them.
+        // A new tile puts the floats back above every tile, even one clicked over them. So does
+        // leaving the floating layout, where they were all alike.
         let new_tile = matches!(action, Open(..) | ToggleFloat)
-            && target.is_some_and(|target| !self.floats(target));
+            && target.is_some_and(|target| !self.floats(target))
+            || matches!(action, Layout(_)) && !floating_layout;
         let place = |window| expected.iter().position(|&w| w == window && chosen != Some(w));
         for &window in &shown {
             for front in self.above(window) {
@@ -769,6 +793,46 @@ fn a_new_tile_stays_in_front_while_a_menu_is_open_or_once_another_window_has_foc
         window_server::set_space_window_list_for_connection_override(None);
         assert_eq!(sim.shown(), [tile, float], "{case}");
         assert_eq!(sim.key, Some(if case == "menu" { tile } else { float }), "{case}");
+    }
+}
+
+#[test]
+fn a_float_opened_with_two_tiles_on_an_empty_workspace_stays_above_them() {
+    // Its app loses the focus before it reports its window, so Rift knows of no focus yet.
+    for salt in 1..40 {
+        // Other windows are on another workspace. The second app would raise its own.
+        let mut sim = play(1, &[Open(false, 0), Open(false, 0), Switch(1)]);
+        sim.rng = Rng(salt);
+        let float = sim.open(true, 0);
+        let tiles = [sim.open(false, 0), sim.open(false, 0)];
+        sim.settle().unwrap();
+        window_server::set_space_window_list_for_connection_override(None);
+        assert_eq!(sim.shown(), [float, tiles[1], tiles[0]], "salt {salt}");
+        assert_eq!(sim.key, Some(tiles[1]), "salt {salt}");
+    }
+}
+
+#[test]
+fn floats_stay_floats_and_in_front_after_the_floating_layout() {
+    let (float, tile) = (Open(true, 0), Open(false, 0));
+    let (floating, tiled) = (Layout(LayoutMode::Floating), Layout(LayoutMode::MasterStack));
+    for actions in [
+        // By a rule, then by hand.
+        &[float, tile, floating, tiled][..],
+        &[tile, tile, ToggleFloat, floating, tiled],
+        // Opened there, or made floating again by hand after that.
+        &[floating, float, tile, tiled],
+        &[float, floating, tiled, ToggleFloat, floating, tiled],
+        // Moved to a workspace that tiles, and to one that does not.
+        &[tile, floating, float, Move(1), Switch(1)],
+        &[Switch(1), floating, Switch(0), tile, float, Move(1), Switch(1), tiled],
+        // A tile was clicked over the float.
+        &[float, tile, floating, Click(1), Click(1), tiled],
+    ] {
+        let sim = play(1, actions);
+        let shown = sim.shown();
+        let first_tile = shown.iter().position(|w| !sim.floating[w]).unwrap_or(shown.len());
+        assert!(shown[first_tile..].iter().all(|w| !sim.floating[w]), "{actions:?}: {shown:?}");
     }
 }
 
