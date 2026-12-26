@@ -112,6 +112,8 @@ pub struct Input {
     overview_buttons: Cell<u8>,
     mouse_move_last_timestamp: Cell<Option<u64>>,
     mouse_move_min_interval_ticks: Cell<u64>,
+    /// Latest move dropped since the last admitted one, and when to handle it.
+    dropped_mouse_move: Cell<Option<(Instant, CGPoint)>>,
     mouse_location: Cell<CGPoint>,
     horizontal_mouse_warp: Cell<Option<HorizontalMouseWarp>>,
     warp_screens: RefCell<Vec<CGRect>>,
@@ -201,6 +203,7 @@ enum Recovery {
     TapInvalidated(u64),
     AccessChecked(bool),
     NativeGestureHeld,
+    MouseMoveDropped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,6 +439,7 @@ impl Input {
             overview_buttons: Cell::new(0),
             mouse_move_last_timestamp: Cell::new(None),
             mouse_move_min_interval_ticks: Cell::new(mouse_move_min_interval_ticks),
+            dropped_mouse_move: Cell::new(None),
             mouse_location: Cell::new(CGPoint::new(0.0, 0.0)),
             horizontal_mouse_warp: Cell::new(config.settings.horizontal_mouse_warp),
             warp_screens: RefCell::new(Vec::new()),
@@ -479,7 +483,7 @@ impl Input {
             }
         }
 
-        // One timer for gesture holds and tap recovery.
+        // One timer for gesture holds, dropped mouse moves and tap recovery.
         let mut timer = Timer::manual();
         let mut armed = None;
         let mut tap_deadline = None;
@@ -490,7 +494,8 @@ impl Input {
                 tap_deadline = None;
             }
             let hold = this.gesture_filter.borrow().hold_deadline();
-            let deadline = hold.into_iter().chain(tap_deadline).min();
+            let dropped_move = this.dropped_mouse_move.get().map(|(due, _)| due);
+            let deadline = hold.into_iter().chain(dropped_move).chain(tap_deadline).min();
             if deadline != armed {
                 armed = deadline;
                 timer.set_next_fire(
@@ -500,6 +505,9 @@ impl Input {
             tokio::select! {
                 Some(()) = timer.next(), if armed.is_some() => {
                     armed = None;
+                    if dropped_move.is_some_and(|due| due <= Instant::now()) {
+                        this.publish_dropped_mouse_move();
+                    }
                     if deadline != tap_deadline {
                         let owner = this.gesture_control.ownership_guard();
                         this.gesture_filter.borrow_mut().release_expired(*owner);
@@ -512,7 +520,7 @@ impl Input {
                 maybe_recovery = recovery_rx.recv() => {
                     let Some(recovery) = maybe_recovery else { break };
                     match recovery {
-                        Recovery::NativeGestureHeld => {}
+                        Recovery::NativeGestureHeld | Recovery::MouseMoveDropped => {}
                         Recovery::AccessChecked(granted) => this.access_checked(granted, &recovery_tx),
                         Recovery::TapInvalidated(generation) => {
                             this.rebuild_invalidated_event_tap(generation, &recovery_tx);
@@ -613,6 +621,7 @@ impl Input {
                 if authority.is_some_and(|authority| !authority.allows_warp()) {
                     return;
                 }
+                self.dropped_mouse_move.set(None);
                 self.mouse_focus_publisher.take_latest();
                 if let Err(e) = event::warp_mouse(point) {
                     warn!("Failed to warp mouse: {e:?}");
@@ -803,7 +812,10 @@ impl Input {
     }
 
     #[inline]
-    fn reset_mouse_move_sample_gate(&self) { self.mouse_move_last_timestamp.set(None); }
+    fn reset_mouse_move_sample_gate(&self) {
+        self.mouse_move_last_timestamp.set(None);
+        self.dropped_mouse_move.set(None);
+    }
 
     fn reconcile_after_tap_reenabled(&self) {
         // A release may have been lost; do not activate from a later unrelated event.
@@ -834,6 +846,14 @@ impl Input {
         event: &CGEvent,
         proxy: Option<CGEventTapProxy>,
     ) -> bool {
+        match event_type {
+            CGEventType::LeftMouseDown | CGEventType::RightMouseDown => {
+                self.dropped_mouse_move.set(None);
+            }
+            // The pointer got there before the key, whose command must win.
+            CGEventType::KeyDown => self.publish_dropped_mouse_move(),
+            _ => {}
+        }
         if self.mission_control_active.get()
             && matches!(
                 event_type,
@@ -1154,23 +1174,51 @@ impl Input {
 
         // Publish positions only. WindowServer hit testing and focus eligibility
         // belong on the reactor, outside the synchronous input callback.
-        if state.focus_follows_mouse_config_enabled
-            && state.focus_follows_mouse_enabled
-            && !state.disable_hotkey_active
-            && state.captured_button.is_none()
-            && !mouse_modifier_held(state.mouse_settings.modifier, state.current_flags)
-        {
-            // Secondary pointer consumers above do not participate in focus
-            // suppression or window resolution.
-            drop(state);
-            self.on_mouse_focus(loc);
-        }
+        // Secondary pointer consumers above do not participate in focus
+        // suppression or window resolution.
+        drop(state);
+        self.on_mouse_focus(loc);
 
         true
     }
 
+    fn allows_mouse_focus(&self) -> bool {
+        let state = self.state.borrow();
+        state.event_processing_enabled
+            && !self.mission_control_active.get()
+            && state.focus_follows_mouse_config_enabled
+            && state.focus_follows_mouse_enabled
+            && !state.disable_hotkey_active
+            && state.captured_button.is_none()
+            && !mouse_modifier_held(state.mouse_settings.modifier, state.current_flags)
+    }
+
+    /// The pointer may stop here. Only the first drop of an interval wakes the actor.
+    fn note_dropped_mouse_move(&self, event: &CGEvent, tx: &RecoverySender) {
+        let point = CGEvent::location(Some(event));
+        if let Some((due, _)) = self.dropped_mouse_move.get() {
+            self.dropped_mouse_move.set(Some((due, point)));
+        } else if self.allows_mouse_focus() {
+            let interval = self.mouse_move_min_interval_ticks.get();
+            let last = self.mouse_move_last_timestamp.get().unwrap_or(0);
+            let left = (last + interval).saturating_sub(CGEvent::timestamp(Some(event)));
+            let interval_ns = mouse_move_interval_ns(self.state.borrow().low_power_mode);
+            let due = Instant::now() + Duration::from_nanos(interval_ns * left / interval);
+            self.dropped_mouse_move.set(Some((due, point)));
+            let _ = tx.send(Recovery::MouseMoveDropped);
+        }
+    }
+
+    fn publish_dropped_mouse_move(&self) {
+        if let Some((_, point)) = self.dropped_mouse_move.take() {
+            self.on_mouse_focus(point);
+        }
+    }
+
     fn on_mouse_focus(&self, loc: CGPoint) {
-        _ = self.mouse_focus_publisher.publish(&self.events_tx, loc);
+        if self.allows_mouse_focus() {
+            _ = self.mouse_focus_publisher.publish(&self.events_tx, loc);
+        }
     }
 
     fn maybe_horizontal_mouse_warp(&self, event: &CGEvent) -> Option<CGPoint> {
@@ -1201,6 +1249,7 @@ impl Input {
             return None;
         }
         self.mouse_move_last_timestamp.set(Some(timestamp));
+        self.dropped_mouse_move.set(None);
         Some(CGEvent::location(Some(event)))
     }
 
@@ -1471,6 +1520,7 @@ unsafe extern "C-unwind" fn input_callback(
         match this.admit_mouse_move(event) {
             Some(point) => Some(warped.unwrap_or(point)),
             None => {
+                this.note_dropped_mouse_move(event, &ctx.recovery_tx);
                 return event_ref.as_ptr();
             }
         }
@@ -1629,12 +1679,15 @@ fn mouse_modifier_held(modifier: MouseModifier, flags: CGEventFlags) -> bool {
 }
 
 #[inline]
-fn mouse_move_sampling_profile(low_power_mode: bool) -> u64 {
-    let interval_ns = if low_power_mode {
+fn mouse_move_interval_ns(low_power_mode: bool) -> u64 {
+    if low_power_mode {
         MOUSE_MOVE_MIN_INTERVAL_NS_LOW_POWER
     } else {
         MOUSE_MOVE_MIN_INTERVAL_NS_NORMAL
-    };
+    }
+}
+
+fn mouse_move_sampling_profile(low_power_mode: bool) -> u64 {
     // HID CGEvent timestamps use Mach ticks, unlike Session timestamps.
     // Convert the interval during configuration, not each hardware event.
     #[repr(C)]
@@ -1648,7 +1701,7 @@ fn mouse_move_sampling_profile(low_power_mode: bool) -> u64 {
     let mut timebase = Timebase { numer: 0, denom: 0 };
     let status = unsafe { mach_timebase_info(&mut timebase) };
     assert!(status == 0 && timebase.numer != 0 && timebase.denom != 0);
-    interval_in_ticks(interval_ns, timebase.numer, timebase.denom)
+    interval_in_ticks(mouse_move_interval_ns(low_power_mode), timebase.numer, timebase.denom)
 }
 
 const WARP_EDGE_THRESHOLD: f64 = 3.0;
@@ -1939,6 +1992,81 @@ mod tests {
         assert!(input.admit_mouse_move(&event).is_none());
         CGEvent::set_timestamp(Some(&event), start);
         assert!(input.admit_mouse_move(&event).is_some());
+    }
+
+    #[test]
+    fn last_mouse_move_before_a_stop_is_published_once() {
+        let (mut input, _, _events) = input();
+        let (_requests_tx, requests_rx) = actor::channel();
+        input.requests_rx = Some(requests_rx);
+        {
+            let state = input.state.get_mut();
+            state.focus_follows_mouse_config_enabled = true;
+            state.event_processing_enabled = true;
+            state.low_power_mode = false;
+        }
+        // Keep the actor from installing a real tap.
+        input.tap_access.set(TapAccess::Denied);
+        input.mouse_move_min_interval_ticks.set(100);
+        let publisher = input.mouse_focus_publisher.clone();
+        let (recovery_tx, mut wakes) = tokio::sync::mpsc::unbounded_channel();
+        let send = |input: &Input, ty: CGEventType, timestamp: u64, x: f64| {
+            let mut ctx = CallbackCtx {
+                this: input,
+                recovery_tx: recovery_tx.clone(),
+                tap_generation: 0,
+            };
+            let event = CGEvent::new(None).unwrap();
+            CGEvent::set_type(Some(&event), ty);
+            CGEvent::set_timestamp(Some(&event), timestamp);
+            CGEvent::set_location(Some(&event), CGPoint::new(x, 10.0));
+            unsafe {
+                input_callback(
+                    core::ptr::null_mut(),
+                    ty,
+                    core::ptr::NonNull::from(&*event),
+                    (&mut ctx as *mut CallbackCtx).cast(),
+                );
+            }
+        };
+        let moved = CGEventType::MouseMoved;
+        let point = |x| Some(CGPoint::new(x, 10.0));
+
+        // Dropped moves wake the actor once, and an admitted one replaces them.
+        send(&input, moved, 1000, 1.0);
+        send(&input, moved, 1010, 2.0);
+        send(&input, moved, 1020, 3.0);
+        assert!(wakes.try_recv().is_ok() && wakes.try_recv().is_err());
+        send(&input, moved, 1100, 4.0);
+        assert_eq!(publisher.take_latest(), point(4.0));
+        input.publish_dropped_mouse_move();
+        assert_eq!(publisher.take_latest(), None);
+
+        // A click discards the dropped move; a key follows it.
+        send(&input, moved, 1110, 5.0);
+        send(&input, CGEventType::LeftMouseDown, 1111, 5.0);
+        input.publish_dropped_mouse_move();
+        assert_eq!(publisher.take_latest(), None);
+        send(&input, moved, 1112, 6.0);
+        send(&input, CGEventType::KeyDown, 1113, 6.0);
+        assert_eq!(publisher.take_latest(), point(6.0));
+
+        // Focus follows mouse was turned off before the interval ended.
+        send(&input, moved, 1114, 7.0);
+        input.state.get_mut().focus_follows_mouse_enabled = false;
+        input.publish_dropped_mouse_move();
+        assert_eq!(publisher.take_latest(), None);
+        input.state.get_mut().focus_follows_mouse_enabled = true;
+
+        // The actor's own timer handles the last one.
+        send(&input, moved, 1115, 8.0);
+        crate::sys::executor::Executor::run(async {
+            tokio::select! {
+                _ = input.run() => {}
+                _ = crate::sys::timer::Timer::sleep(Duration::from_millis(200)) => {}
+            }
+        });
+        assert_eq!(publisher.take_latest(), point(8.0));
     }
 
     #[test]
