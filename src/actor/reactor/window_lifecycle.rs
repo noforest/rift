@@ -467,11 +467,16 @@ impl Reactor {
         let engine = &self.layout_manager.layout_engine;
         if effects.source_workspace.is_none()
             && engine.focused_window().is_some()
-            && !engine.is_window_floating(window)
             && let Some(space) = self.assigned_space_for_window_id(window)
             && !self.window_in_non_active_workspace(space, window)
         {
-            self.focus.tiles_opened.push((window, Instant::now()));
+            if !engine.is_window_floating(window) {
+                self.focus.tiles_opened.push((window, Instant::now()));
+            }
+            // A hover still to be replayed is a real move.
+            if !self.focus.missed_hover {
+                self.focus.resting_at = window_server::current_cursor_location().ok();
+            }
         }
         // The app came forward to open this window, not for its hidden one, and the user has not
         // moved on since.
@@ -479,9 +484,12 @@ impl Reactor {
             && self.window_is_standard(window)
             && let Some(space) = self.assigned_space_for_window_id(window)
             && !self.window_in_non_active_workspace(space, window)
-            && let Some((_, kept, at)) = self.kept_focus.take_if(|(pid, ..)| *pid == window.pid)
-            && at.elapsed() < REFUSAL_HOLD
-            && kept == self.layout_manager.layout_engine.focused_window()
+            && (self.kept_focus.take_if(|(pid, ..)| *pid == window.pid).is_some_and(
+                |(_, kept, at)| {
+                    at.elapsed() < REFUSAL_HOLD
+                        && kept == self.layout_manager.layout_engine.focused_window()
+                },
+            ) || self.desktop_awaits_window(space, window.pid))
         {
             self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, window));
             self.stage_layout_focus(changes, Vec::new(), window, Quiet::No);
@@ -498,6 +506,26 @@ impl Reactor {
         {
             self.refocus_state = RefocusState::Pending(space, None);
         }
+    }
+
+    /// Whether the desktop only has the focus because Rift knew of no window on `space`, and no
+    /// app but `pid` came forward since.
+    fn desktop_awaits_window(&self, space: SpaceId, pid: pid_t) -> bool {
+        let tracker = &self.main_window_tracker;
+        let Some(since) = tracker.desktop_since else { return false };
+        let front = tracker
+            .global_frontmost()
+            .filter(|&front| front != pid && tracker.frontmost_since.is_some_and(|at| at > since));
+        let is_finder = |front| {
+            let bundle_id = self.apps.get(&front).map_or_else(
+                || crate::sys::app::bundle_info_for_pid(front).0,
+                |app| app.info.bundle_id.clone(),
+            );
+            bundle_id.is_none_or(|id| id == "com.apple.finder")
+        };
+        self.layout_manager.layout_engine.focused_window().is_none()
+            && self.workspace_command_space() == Some(space)
+            && front.is_none_or(is_finder)
     }
 
     pub(super) fn project_observed_window(

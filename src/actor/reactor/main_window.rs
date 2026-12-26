@@ -14,6 +14,8 @@ pub(crate) struct MainWindowTracker {
     window_server_focus_authoritative: bool,
     native_space: Option<SpaceId>,
     sampled_at: Option<Instant>,
+    /// When Rift gave the focus to the desktop, until a click or a window takes it.
+    pub(super) desktop_since: Option<Instant>,
     /// The window last focused without a raise, and the front window of its app, which
     /// WindowServer reports as focused instead. `None` once it closed: the next one is in front.
     pub(super) in_place: Option<(WindowId, Option<WindowId>)>,
@@ -88,6 +90,7 @@ impl MainWindowTracker {
                 }
                 self.native_space = Some(space);
                 self.sampled_at = at;
+                self.desktop_since = None;
                 self.window_server_focus_authoritative = true;
                 self.window_server_focus = Some(wid);
                 return None;
@@ -189,6 +192,7 @@ impl MainWindowTracker {
     pub(super) fn focus_desktop(&mut self) {
         self.window_server_focus = None;
         self.sampled_at = Some(Instant::now());
+        self.desktop_since = self.sampled_at;
         if let Some(app) = self.global_frontmost.and_then(|pid| self.apps.get_mut(&pid)) {
             app.is_frontmost = false;
         }

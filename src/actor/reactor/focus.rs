@@ -158,7 +158,7 @@ pub(super) struct FocusState {
     /// The window whose covers are coming back. Until then hover would see it uncovered.
     pub(super) recovering: Option<(WindowId, Instant)>,
     pub(super) input_at: Option<Instant>,
-    /// Where the pointer was at the last command, until it really moves.
+    /// Where the pointer was at the last command or new window, until it really moves.
     pub(super) resting_at: Option<CGPoint>,
     /// Whether the pointer really moved while an explicit focus was landing.
     pub(super) missed_hover: bool,
@@ -731,6 +731,7 @@ impl Reactor {
         self.focus.restack.clear();
         self.focus.tiles_opened.clear();
         self.focus.missed_hover = false;
+        self.main_window_tracker.desktop_since = None;
         self.expect_input_raise();
     }
 
@@ -774,7 +775,7 @@ impl Reactor {
         }
     }
 
-    /// Whether the pointer has not really moved since the last command, which it must not undo.
+    /// Whether the pointer has not really moved since a command or a new window set the focus.
     pub(super) fn pointer_rests(&mut self) -> bool {
         let Some(from) = self.focus.resting_at else { return false };
         let rests = window_server::current_cursor_location()

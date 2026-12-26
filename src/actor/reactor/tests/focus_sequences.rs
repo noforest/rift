@@ -983,6 +983,53 @@ fn a_tile_whose_app_reports_it_late_opens_below_the_floats() {
 }
 
 #[test]
+fn a_hand_resting_on_the_mouse_does_not_take_focus_from_a_new_window() {
+    for (floating, app) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+        let mut sim =
+            plays(&[(Open(false, 0), false), (Open(false, 1), false), (Hover(1), false)]);
+        let under = sim.key.unwrap();
+        let opened = sim.open(floating, app);
+        sim.settle().unwrap();
+        sim.nudge(under, 1.);
+        sim.settle().unwrap();
+        assert_eq!(sim.key, Some(opened), "{floating}, {app}");
+        sim.nudge(under, 9.);
+        sim.settle().unwrap();
+        assert_eq!(sim.key, Some(under), "{floating}, {app}");
+    }
+}
+
+/// Open a window on a workspace, leave for an empty one and come back before its app reports it.
+fn returns_to_an_opening_window(salt: u32, floating: bool, end: fn(&mut Sim)) -> Sim {
+    let mut sim = plays(&[(Open(false, 0), false), (Switch(2), false)]);
+    for action in [Open(floating, 0), Switch(1), Switch(2)] {
+        sim.play(Step { action, late: true, salt }).unwrap();
+    }
+    end(&mut sim);
+    sim.settle().unwrap();
+    sim
+}
+
+#[test]
+fn a_window_reported_after_a_quick_return_takes_focus_from_the_desktop() {
+    for (salt, floating) in (1..40).flat_map(|salt| [(salt, false), (salt, true)]) {
+        let sim = returns_to_an_opening_window(salt, floating, |_| {});
+        let opened = Some(WindowId::new(SELF_RAISER, 2));
+        assert_eq!(sim.key, opened, "{salt}");
+        assert_eq!(sim.reactor.main_window(), opened, "{salt}");
+
+        let clicked = |sim: &mut Sim| sim.reactor.handle_event(Event::FocusInput);
+        let other_app = |sim: &mut Sim| {
+            sim.reactor.handle_event(Event::ApplicationGloballyActivated(FIRST_PID));
+            sim.events.retain(|(thread, _)| *thread != WM);
+        };
+        for taken in [clicked, other_app] {
+            assert_eq!(returns_to_an_opening_window(salt, floating, taken).key, None, "{salt}");
+        }
+    }
+}
+
+#[test]
 fn random_actions_keep_focus_order_and_places() {
     let seeds = std::env::var("RIFT_SEQUENCES").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
     let mut failures = BTreeMap::<String, (usize, u32, Vec<Step>)>::new();
