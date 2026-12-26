@@ -364,7 +364,7 @@ impl Reactor {
                     windows = self.windows.workspace_windows(id);
                     windows.retain(|wid| {
                         self.apps.contains_key(&wid.pid)
-                            && self.windows.window(*wid).is_some_and(|window| window.is_admitted())
+                            && self.windows.is_admitted(*wid)
                     });
                 }
                 let window_count = windows.len();

@@ -8089,6 +8089,43 @@ fn fast_cycling_in_a_stack_keeps_the_order_of_the_floats() {
 }
 
 #[test]
+fn menu_bar_ignores_a_closed_window_until_it_reopens() {
+    for floating in [false, true] {
+        let (mut apps, mut reactor) = test_context();
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+        if floating {
+            reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+        }
+        reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+        apps.simulate_until_quiet(&mut reactor);
+        let (menu_tx, mut menu_rx) = actor::channel();
+        reactor.menu_tx = Some(menu_tx);
+        let mut shown = |reactor: &mut Reactor, event| {
+            reactor.handle_event(event);
+            let updates = std::iter::from_fn(|| menu_rx.try_recv().ok());
+            updates
+                .filter_map(|(_, event)| match event {
+                    menu_bar::Event::Update(update) => {
+                        Some(update.displays[0].workspaces[0].window_count)
+                    }
+                    _ => None,
+                })
+                .last()
+        };
+
+        let window = WindowId::new(1, 1);
+        let closed = super::WindowInvalidationSource::AxDestroyedNotification;
+        assert_eq!(shown(&mut reactor, Event::WindowInvalidated(window, closed)), Some(0));
+        let id = reactor.test_window_server_id(window);
+        let reopened =
+            Event::WindowCreated(window, make_window(1), window_server::get_window(id), None);
+        assert_eq!(shown(&mut reactor, reopened), Some(1));
+    }
+}
+
+#[test]
 fn returning_to_a_stack_keeps_its_tile_below_the_floats() {
     let (mut apps, mut reactor, _) = stack_under_floats();
     let (notify_tx, _notify_rx) = crate::actor::channel();
