@@ -9,12 +9,14 @@ use std::time::{Duration, Instant};
 use objc2_core_foundation::{CGPoint, CGRect};
 use tracing::trace;
 
-use super::{Event, Reactor};
+use super::{Event, Reactor, WindowState};
 use crate::actor::app::{Quiet, Request, WindowId};
 use crate::actor::window_notify;
 use crate::actor::wm_controller::WmEvent;
+use crate::common::config::LayoutMode;
 use crate::sys::geometry::CGRectExt;
 use crate::sys::screen::SpaceId;
+use crate::sys::window_server::{WindowServerId, space_window_list_for_connection};
 
 const QUEUED: u8 = 0;
 const ISSUED: u8 = 1;
@@ -22,6 +24,7 @@ const REVOKED: u8 = 2;
 const FINISHED: u8 = 3;
 const FOCUS_LIFETIME: Duration = Duration::from_secs(1);
 const STACK_BUDGET: Duration = Duration::from_millis(250);
+const FLOAT_RAISE_ATTEMPTS: u8 = 3;
 
 #[derive(Clone, Debug)]
 pub struct FocusAuthority {
@@ -127,6 +130,8 @@ pub(super) struct FocusState {
     generation: u64,
     stacking: Option<Stacking>,
     warp: Option<FocusAuthority>,
+    /// Float raises in a row that left a float covered: some apps refuse AXRaise.
+    float_raises: u8,
     // Only issued operations can have late native effects. Keep a bounded
     // history while another intent is pending. Native events have no request ID.
     superseded: VecDeque<(WindowId, Instant)>,
@@ -156,6 +161,7 @@ impl FocusState {
                 self.remember(window, stack.authority.deadline);
             }
         }
+        self.float_raises = 0;
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -266,6 +272,81 @@ impl Reactor {
         } else {
             self.dispatch_focus();
         }
+    }
+
+    /// Focusing a tile brings it to the front natively. Put the floating windows it
+    /// covers back above it, without changing their own order.
+    pub(super) fn raise_covered_floats(&mut self) {
+        if self.focus.latest.is_some()
+            || self.focus.stacking.is_some()
+            || self.refreshes_blocked()
+            || self.is_mission_control_active()
+            || self.is_in_drag()
+        {
+            return;
+        }
+        let attempts = std::mem::take(&mut self.focus.float_raises);
+        let engine = &self.layout_manager.layout_engine;
+        let Some(tile) = self.main_window().filter(|&tile| !engine.is_window_floating(tile)) else {
+            return;
+        };
+        let Some(space) = self.focus_space(tile).filter(|&space| {
+            self.main_window_tracker.native_focus_at(tile, Some(space))
+                && self.is_space_active(space)
+                && engine.workspaces().is_window_in_active_workspace(&self.windows, space, tile)
+                && engine.active_layout_mode_at(space) != LayoutMode::Floating
+        }) else {
+            return;
+        };
+        let Some(frame) = self.windows.window(tile).map(|state| state.frame_monotonic) else {
+            return;
+        };
+        let stays_above = |wid: WindowId, state: &WindowState| {
+            // AXRaise on a window of the active app would take focus from the tile.
+            wid.pid != tile.pid
+                // An admitted dialog can be a tile.
+                && (engine.is_window_floating(wid) || !self.windows.is_admitted(wid))
+                && self.is_float_or_dialog(wid, state, space)
+        };
+        if !self
+            .windows
+            .iter_windows()
+            .any(|(wid, state)| stays_above(wid, state) && overlaps(&frame, &state.frame_monotonic))
+        {
+            return;
+        }
+
+        let order = space_window_list_for_connection(&[space.get()], 0, false);
+        let mut below_tile = false;
+        let mut floats = Vec::new();
+        let mut covered = 0;
+        for id in order {
+            let Some(wid) = self.windows.tracked_window_id(WindowServerId::new(id)) else {
+                continue;
+            };
+            below_tile |= wid == tile;
+            if let Some(state) = self.windows.window(wid)
+                && stays_above(wid, state)
+            {
+                floats.push(wid);
+                if below_tile && overlaps(&frame, &state.frame_monotonic) {
+                    covered = floats.len();
+                }
+            }
+        }
+        floats.truncate(covered);
+        if floats.is_empty() {
+            return;
+        }
+        if attempts < FLOAT_RAISE_ATTEMPTS {
+            floats.reverse();
+            let plan = FocusPlan {
+                raise_windows: floats.chunk_by(|a, b| a.pid == b.pid).map(<[_]>::to_vec).collect(),
+                ..Default::default()
+            };
+            self.submit_focus(plan, None);
+        }
+        self.focus.float_raises = FLOAT_RAISE_ATTEMPTS.min(attempts + 1);
     }
 
     fn focus_space(&self, window: WindowId) -> Option<SpaceId> {

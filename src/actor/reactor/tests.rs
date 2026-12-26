@@ -7430,6 +7430,192 @@ fn hovering_a_tile_keeps_floating_windows_above_it() {
     assert!(below_a_sibling.is_none());
 }
 
+/// A tile of app 1, native focus on it, and a floating window of apps 2 and 3 inside it.
+fn focused_tile_with_floats() -> (Apps, Reactor, [WindowId; 3]) {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    let wids = [1, 2, 3].map(|pid| WindowId::new(pid, 1));
+    for float in &wids[1..] {
+        let wsid = WindowServerId::new(float.pid as u32 * 10000 + 1);
+        let info = make_window_info(screen, Some(wsid), "Float", None);
+        apps.make_app_and_settle(&mut reactor, float.pid, vec![info]);
+        reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, *float));
+        reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+        apps.simulate_until_quiet(&mut reactor);
+    }
+    let mut inside = reactor.windows.window(wids[0]).unwrap().frame_monotonic;
+    inside.size.width /= 2.;
+    for float in &wids[1..] {
+        reactor.windows.window_mut(*float).unwrap().frame_monotonic = inside;
+    }
+    reactor.handle_event(Event::ApplicationGloballyActivated(1));
+    reactor.handle_event(Event::WindowServerFocusChanged(wids[0], space, None));
+    apps.requests();
+    (apps, reactor, wids)
+}
+
+fn set_window_order(reactor: &Reactor, order: &[WindowId]) {
+    let order = order.iter().map(|&wid| reactor.test_window_server_id(wid).as_u32()).collect();
+    window_server::set_space_window_list_for_connection_override(Some(order));
+}
+
+/// Raise windows in the front-to-back `order` until Rift asks for no more, and return them.
+/// Fails on a focus request.
+fn stack_windows(
+    apps: &mut Apps,
+    reactor: &mut Reactor,
+    order: &mut Vec<WindowId>,
+) -> Vec<WindowId> {
+    let mut stacked = Vec::new();
+    loop {
+        let requests = apps.requests();
+        assert!(!requests.iter().any(|request| matches!(request, Request::Focus(..))));
+        let Some((windows, generation)) = requests.into_iter().find_map(|request| match request {
+            Request::Stack(windows, authority) => Some((windows, authority.generation)),
+            _ => None,
+        }) else {
+            return stacked;
+        };
+        for window in windows {
+            order.retain(|&wid| wid != window);
+            order.insert(0, window);
+            stacked.push(window);
+        }
+        set_window_order(reactor, order);
+        reactor.handle_event(Event::StackFinished(generation));
+    }
+}
+
+#[test]
+fn focusing_a_tile_raises_the_floats_it_covers_back_to_front() {
+    let space = SpaceId::new(1);
+    for (case, order, expected) in [
+        ("covered", [0, 1, 2], vec![2, 1]),
+        ("only the back float covered", [1, 0, 2], vec![2, 1]),
+        ("beside the tile", [0, 1, 2], vec![]),
+        ("floating layout", [0, 1, 2], vec![]),
+        ("other workspace", [0, 1, 2], vec![2]),
+        ("dialog", [0, 1, 2], vec![2, 1]),
+        ("tiled dialog", [0, 1, 2], vec![2]),
+    ] {
+        let (mut apps, mut reactor, wids) = focused_tile_with_floats();
+        match case {
+            "beside the tile" => {
+                for float in &wids[1..] {
+                    let frame = &mut reactor.windows.window_mut(*float).unwrap().frame_monotonic;
+                    frame.origin.x += 2000.;
+                }
+            }
+            "floating layout" => {
+                set_layout_mode(&mut reactor, LayoutMode::Floating);
+                apps.simulate_until_quiet(&mut reactor);
+            }
+            "other workspace" => {
+                let other = reactor.test_workspace(space, 1);
+                assert!(reactor.assign_test_window_to_workspace(space, wids[1], other));
+            }
+            "dialog" | "tiled dialog" => {
+                reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, wids[1]));
+                reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+                apps.simulate_until_quiet(&mut reactor);
+                let tile_frame = reactor.windows.window(wids[0]).unwrap().frame_monotonic;
+                let state = reactor.windows.window_mut(wids[1]).unwrap();
+                state.frame_monotonic = tile_frame;
+                state.manage_override = Some(case == "tiled dialog");
+                state.info.ax_role = Some("AXWindow".into());
+                state.info.ax_subrole = Some("AXDialog".into());
+                let info = state.info.clone();
+                reactor.transient_focus.ax(info.sys_id.unwrap(), 2, &info, space);
+            }
+            _ => {}
+        }
+        let expected: Vec<_> = expected.into_iter().map(|index: usize| wids[index]).collect();
+        // Covered again after the raise took effect.
+        for _ in 0..2 {
+            let mut order = order.map(|index| wids[index]).to_vec();
+            set_window_order(&reactor, &order);
+            reactor.handle_event(Event::WindowServerFocusChanged(wids[0], space, None));
+            let stacked = stack_windows(&mut apps, &mut reactor, &mut order);
+            assert_eq!(stacked, expected, "{case}");
+        }
+        window_server::set_space_window_list_for_connection_override(None);
+    }
+}
+
+#[test]
+fn a_tile_moved_over_a_float_raises_it_and_a_refused_raise_is_given_up() {
+    let (mut apps, mut reactor, [tile, front, back]) = focused_tile_with_floats();
+    set_layout_mode(&mut reactor, LayoutMode::MasterStack);
+    apps.simulate_until_quiet(&mut reactor);
+    set_window_order(&reactor, &[tile, front, back]);
+    // Moves tiles without any focus change.
+    reactor.handle_test_layout_command(LayoutCommand::AdjustMasterRatio(0.1));
+    let mut raises = 0;
+    while let Some(generation) = apps.requests().iter().find_map(|request| match request {
+        Request::Stack(_, authority) => Some(authority.generation),
+        _ => None,
+    }) {
+        raises += 1;
+        assert!(raises <= 6);
+        reactor.handle_event(Event::StackFinished(generation));
+    }
+    // Three attempts for each of the two floats.
+    assert_eq!(raises, 6);
+    window_server::set_space_window_list_for_connection_override(None);
+}
+
+#[test]
+fn focusing_a_tile_never_raises_a_float_of_its_own_app() {
+    let (mut apps, mut reactor, [_, float, other]) = focused_tile_with_floats();
+    let (space, tile) = (SpaceId::new(1), WindowId::new(2, 2));
+    let frame = reactor.windows.window(float).unwrap().frame_monotonic;
+    reactor.add_test_window(tile, WindowServerId::new(20002), Some(space), frame);
+    reactor.assign_test_window_to_active_workspace(space, tile);
+    reactor.handle_test_layout_event(LayoutEvent::WindowAdded(space, tile));
+    let mut order = vec![tile, float, other];
+    set_window_order(&reactor, &order);
+    reactor.handle_event(Event::ApplicationGloballyActivated(2));
+    reactor.handle_event(Event::WindowServerFocusChanged(tile, space, None));
+    assert_eq!(stack_windows(&mut apps, &mut reactor, &mut order), [other]);
+    window_server::set_space_window_list_for_connection_override(None);
+}
+
+#[test]
+fn a_focus_from_rift_raises_the_covered_floats_once_it_settles() {
+    let (mut apps, mut reactor, [tile, front, back]) = focused_tile_with_floats();
+    let space = SpaceId::new(1);
+    let (verify_tx, _verify_rx) = actor::channel();
+    reactor.window_notify_tx = Some(verify_tx);
+    reactor.handle_event(Event::ApplicationGloballyActivated(front.pid));
+    reactor.handle_event(Event::WindowServerFocusChanged(front, space, None));
+    apps.requests();
+    let mut order = vec![tile, front, back];
+    set_window_order(&reactor, &order);
+    reactor.commit_test(|reactor, changes| reactor.stage_focus(changes, tile));
+    reactor.handle_event(Event::ApplicationGloballyActivated(tile.pid));
+    reactor.handle_event(Event::ApplicationActivated(tile.pid, Quiet::No));
+    let generation = apps
+        .requests()
+        .iter()
+        .find_map(|request| match request {
+            Request::Focus(_, authority, _) => Some(authority.generation),
+            _ => None,
+        })
+        .unwrap();
+    reactor.handle_event(Event::FocusExecuted(
+        tile,
+        generation,
+        focus::FocusExecution::Issued,
+    ));
+    assert!(stack_windows(&mut apps, &mut reactor, &mut order).is_empty());
+    let now = Instant::now();
+    reactor.handle_event(Event::FocusVerified(generation, space, Some(tile), now));
+    assert_eq!(stack_windows(&mut apps, &mut reactor, &mut order), [back, front]);
+    window_server::set_space_window_list_for_connection_override(None);
+}
+
 #[test]
 fn hovering_a_tile_never_covers_part_of_a_float_or_dialog_of_its_app() {
     for (dialog, beside) in [(false, false), (true, false), (false, true), (true, true)] {

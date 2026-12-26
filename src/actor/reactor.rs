@@ -1411,6 +1411,16 @@ impl Reactor {
         let previously_focused_window = self.main_window();
         let claim_suppressed_ffm =
             self.windows.suppresses_focus_follows_mouse(previously_focused_window);
+        // A pending focus or a drag defers the check to the event that ends it.
+        let check_floats = self.focus.pending().is_some()
+            || self.is_in_drag()
+            || matches!(
+                event,
+                Event::WindowServerFocusChanged(..)
+                    | Event::FocusExecuted(..)
+                    | Event::StackFinished(..)
+                    | Event::ApplicationGloballyActivated(..)
+            );
         let mut changes = Changes::default();
         let error = self.dispatch(event, &mut changes).err();
         // Moving focus between visible workspaces changes is_focused without
@@ -1443,11 +1453,15 @@ impl Reactor {
         if let Some(space) = ready_space {
             self.expose_space_if_known(space);
         }
+        let check_floats = check_floats || changes.has_layouts();
         self.finish(
             changes,
             focused_window.filter(|_| focused_window != previously_focused_window),
             error,
         );
+        if check_floats {
+            self.raise_covered_floats();
+        }
         if ready_space.is_some()
             && let Some(tx) = self.startup_ready.take()
         {
@@ -5162,6 +5176,19 @@ impl Reactor {
         })
     }
 
+    /// Whether `wid` is a floating window of the active workspace or a visible dialog.
+    fn is_float_or_dialog(&self, wid: WindowId, state: &WindowState, space: SpaceId) -> bool {
+        let engine = &self.layout_manager.layout_engine;
+        let floats = engine.is_window_floating(wid)
+            && engine.workspaces().is_window_in_active_workspace(&self.windows, space, wid);
+        let dialog = state
+            .info
+            .sys_id
+            .and_then(|id| self.transient_focus.windows.get(&id))
+            .is_some_and(|dialog| dialog.visible);
+        floats || dialog
+    }
+
     // Returns true if the window should be raised on mouse over considering
     // active workspace membership and potential occlusion of floating windows above it.
     pub(crate) fn should_raise_on_mouse_over(&self, wid: WindowId, space: Option<SpaceId>) -> bool {
@@ -5206,19 +5233,11 @@ impl Reactor {
             return true;
         };
 
-        let engine = &self.layout_manager.layout_engine;
-        let floating = engine.is_window_floating(wid);
+        let floating = self.layout_manager.layout_engine.is_window_floating(wid);
         // A tile must not cover any part of a floating window or dialog. Floating
         // windows may overlap each other, but never hide one completely.
         let would_cover = |other: WindowId, state: &WindowState| {
-            let floats = engine.is_window_floating(other)
-                && engine.workspaces().is_window_in_active_workspace(&self.windows, space, other);
-            let dialog = state
-                .info
-                .sys_id
-                .and_then(|id| self.transient_focus.windows.get(&id))
-                .is_some_and(|dialog| dialog.visible);
-            (floats || dialog)
+            self.is_float_or_dialog(other, state, space)
                 && if floating {
                     candidate_frame.contains_rect(state.frame_monotonic)
                 } else {
