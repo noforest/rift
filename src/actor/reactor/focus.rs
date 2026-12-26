@@ -243,8 +243,9 @@ impl Reactor {
                     && self.workspace_switch_manager.active_workspace_switch == space
                     && self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
                     && self.window_notify_tx.is_some(),
-                in_place: plan.pointer
-                    && space.is_some_and(|space| self.hover_keeps_floats_above(window, space)),
+                // The focused window must end above any other windows being raised.
+                in_place: plan.raise_windows.iter().all(Vec::is_empty)
+                    && space.is_some_and(|space| self.focus_keeps_floats_above(window, space)),
                 warp,
                 overview: overview.map(|(_, stamp)| stamp),
             });
@@ -278,9 +279,9 @@ impl Reactor {
             })
     }
 
-    /// Whether hovering the tile `window` can focus it without a raise, to keep floating
+    /// Whether the tile `window` can take focus without a raise, to keep floating
     /// windows above it. Overlapping tiles and unverifiable focus still need the raise.
-    pub(super) fn hover_keeps_floats_above(&self, window: WindowId, space: SpaceId) -> bool {
+    pub(super) fn focus_keeps_floats_above(&self, window: WindowId, space: SpaceId) -> bool {
         let engine = &self.layout_manager.layout_engine;
         self.window_notify_tx.is_some()
             && !engine.is_window_floating(window)

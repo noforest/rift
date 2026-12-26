@@ -2334,9 +2334,10 @@ impl State {
             let made_key = server.is_some_and(|server| {
                 trace!(?wid, age = ?authority.focus_age(), "Invoking native make-key");
                 let start = Instant::now();
-                let result = window_server::make_key_window_while(self.pid, server, || {
-                    authority.is_current()
-                });
+                let result =
+                    window_server::make_key_window_while(self.pid, server, !in_place, || {
+                        authority.is_current()
+                    });
                 trace!(?wid, elapsed = ?start.elapsed(), ?result, "Focus make-key returned");
                 result.is_ok()
             });

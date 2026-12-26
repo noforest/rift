@@ -7373,12 +7373,24 @@ fn mouse_raise_queries_order_only_when_it_could_cover_a_floating_window() {
     assert_eq!(window_server::window_order_query_count(), before);
 }
 
-/// Two side-by-side tiles of app 1, then hover one of them with a focused floating window
+fn hover(reactor: &mut Reactor, tile: WindowId) {
+    reactor.handle_event(Event::MouseMoved(reactor.test_window_server_id(tile)));
+}
+
+fn command(reactor: &mut Reactor, tile: WindowId) {
+    reactor.handle_event(Event::Command(Command::Reactor(ReactorCommand::FocusWindow {
+        window_id: tile.into(),
+        window_server_id: None,
+    })));
+}
+
+/// Two side-by-side tiles of app 1, then `focus` one of them with a focused floating window
 /// of app 2 inside the first. `order` is front to back.
-fn hover_tile_with_float(
+fn focus_tile_with_float(
     tile: u32,
     first_tile_overhang: f64,
     order: &[WindowId],
+    focus: impl FnOnce(&mut Reactor, WindowId),
 ) -> Option<focus::FocusMode> {
     let (mut apps, mut reactor) = test_context();
     let space = SpaceId::new(1);
@@ -7404,29 +7416,40 @@ fn hover_tile_with_float(
 
     let order = order.iter().map(|&wid| reactor.test_window_server_id(wid).as_u32()).collect();
     window_server::set_space_window_list_for_connection_override(Some(order));
-    let wsid = reactor.test_window_server_id(WindowId::new(1, tile));
+    let tile = WindowId::new(1, tile);
+    let wsid = reactor.test_window_server_id(tile);
     window_server::set_window_spaces_override(wsid, Some(vec![1]));
-    reactor.handle_event(Event::MouseMoved(wsid));
+    focus(&mut reactor, tile);
     window_server::set_window_spaces_override(wsid, None);
     window_server::set_space_window_list_for_connection_override(None);
     apps.requests().into_iter().find_map(|request| match request {
-        Request::Focus(target, _, mode) if target == WindowId::new(1, tile) => Some(mode),
+        Request::Focus(target, _, mode) if target == tile => Some(mode),
         _ => None,
     })
 }
 
 #[test]
-fn hovering_a_tile_keeps_floating_windows_above_it() {
+fn focusing_a_tile_keeps_floating_windows_above_it() {
     let (first, second, float) = (WindowId::new(1, 1), WindowId::new(1, 2), WindowId::new(2, 1));
-    for (tile, order) in [(1, [float, first]), (2, [float, second])] {
-        // One point over the next tile, as a column scrolled off the screen.
-        let mode = hover_tile_with_float(tile, 1., &order);
-        assert!(matches!(mode, Some(focus::FocusMode::NativeInPlace)));
+    for focus in [hover, command] {
+        for (tile, order) in [(1, [float, first]), (2, [float, second])] {
+            // One point over the next tile, as a column scrolled off the screen.
+            let mode = focus_tile_with_float(tile, 1., &order, focus);
+            assert!(matches!(mode, Some(focus::FocusMode::NativeInPlace)));
+        }
+        let overlapping = focus_tile_with_float(2, 10., &[], focus);
+        assert!(matches!(overlapping, Some(focus::FocusMode::Raise)));
     }
-    let overlapping = hover_tile_with_float(2, 10., &[]);
-    assert!(matches!(overlapping, Some(focus::FocusMode::Raise)));
+    let with_other_raises = focus_tile_with_float(2, 0., &[], |reactor, tile| {
+        reactor.commit_test(|reactor, changes| {
+            reactor.stage_raise(changes, vec![tile, float], Some((tile, None)), Quiet::No);
+        });
+        // End the stacking, which runs before the focus request.
+        reactor.expire_focus(Instant::now() + Duration::from_millis(500));
+    });
+    assert!(matches!(with_other_raises, Some(focus::FocusMode::Raise)));
     // Verification would raise it over the float.
-    let below_a_sibling = hover_tile_with_float(1, 0., &[float, second, first]);
+    let below_a_sibling = focus_tile_with_float(1, 0., &[float, second, first], hover);
     assert!(below_a_sibling.is_none());
 }
 

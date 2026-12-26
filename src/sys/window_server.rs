@@ -684,7 +684,7 @@ pub(crate) fn focus_desktop(
         }
         let pid = window.pid();
         let psn = desktop_psn(ProcessSerialNumber::for_pid(pid), || registered_psn(pid))?;
-        make_key_window_with_psn(psn, id, || true).ok()
+        make_key_window_with_psn(psn, id, true, || true).ok()
     };
 
     let focus_role_window = || {
@@ -1207,20 +1207,22 @@ pub fn space_is_fullscreen(sid: u64) -> bool { unsafe { SLSSpaceGetType(*G_CONNE
 
 // credit: https://github.com/Hammerspoon/hammerspoon/issues/370#issuecomment-545545468
 pub fn make_key_window(pid: pid_t, wsid: WindowServerId) -> Result<(), CGError> {
-    make_key_window_while(pid, wsid, || true)
+    make_key_window_while(pid, wsid, true, || true)
 }
 
 pub(crate) fn make_key_window_while(
     pid: pid_t,
     wsid: WindowServerId,
+    click: bool,
     authorized: impl Fn() -> bool,
 ) -> Result<(), CGError> {
-    make_key_window_with_psn(ProcessSerialNumber::for_pid(pid)?, wsid, authorized)
+    make_key_window_with_psn(ProcessSerialNumber::for_pid(pid)?, wsid, click, authorized)
 }
 
 fn make_key_window_with_psn(
     psn: ProcessSerialNumber,
     wsid: WindowServerId,
+    click: bool,
     authorized: impl Fn() -> bool,
 ) -> Result<(), CGError> {
     #[allow(non_upper_case_globals)]
@@ -1240,7 +1242,8 @@ fn make_key_window_with_psn(
         if authorized() {
             cg_ok(_SLPSSetFrontProcessWithOptions(&psn, wsid.0, kCPSUserGenerated))?;
         }
-        if authorized() {
+        // The records are a mouse down and up. Some apps order their window front when clicked.
+        if click && authorized() {
             cg_ok(SLPSPostEventRecordTo(&psn, event1.as_ptr()))?;
             // Once the first record is sent, finish the pair even on supersession.
             cg_ok(SLPSPostEventRecordTo(&psn, event2.as_ptr()))?;
