@@ -338,6 +338,10 @@ impl Reactor {
             .into_iter()
             .filter(|info| {
                 let known = self.windows.tracked_window_id(info.id);
+                // Parked windows can keep a few points on the screen.
+                if known.is_some_and(|wid| self.window_in_non_active_workspace(space, wid)) {
+                    return false;
+                }
                 let known = known.and_then(|wid| Some((wid.pid, self.windows.window(wid)?)));
                 let (pid, frame) =
                     known.map_or((info.pid, info.frame), |(pid, w)| (pid, w.frame_monotonic));
@@ -599,6 +603,11 @@ impl Reactor {
         self.cancel_focus();
         self.focus.superseded.clear();
         self.focus.restack.clear();
+        self.expect_input_raise();
+    }
+
+    /// A raise from here on can come from the input, not from a hover.
+    pub(super) fn expect_input_raise(&mut self) {
         self.focus.self_raise_watch = None;
         self.focus.input_at = Some(Instant::now());
     }

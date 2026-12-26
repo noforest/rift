@@ -8446,23 +8446,30 @@ fn hover_focuses(apps: &mut Apps, reactor: &mut Reactor, window: WindowId) -> bo
 }
 
 /// The app of `tile` puts it in front, then the float comes back above it.
-fn raise_itself(reactor: &mut Reactor, tile: WindowId, float: WindowId) {
+fn raise_itself(reactor: &mut Reactor, tile: WindowId, float: WindowId, reordered: bool) {
     let id = reactor.test_window_server_id(tile);
-    // The first event can come before the new order, and the second changes no visibility.
+    // These can come before the new order, which then has a single event.
     reactor.handle_event(Event::WindowServerUnhidden(id));
+    reactor.handle_loop_event(Event::WindowServerReordered(id));
+    assert!(reactor.focus.self_raise_watch.is_some());
     set_window_order(reactor, &[tile, float]);
-    reactor.handle_event(Event::WindowServerUnhidden(id));
+    if reordered {
+        reactor.handle_loop_event(Event::WindowServerReordered(id));
+    } else {
+        reactor.handle_event(Event::WindowServerUnhidden(id));
+    }
+    assert!(reactor.focus.self_raise_watch.is_none());
     set_window_order(reactor, &[float, tile]);
 }
 
 #[test]
 fn hover_leaves_a_covered_window_alone_once_its_app_raised_it() {
     let (tile, float) = (WindowId::new(1, 1), WindowId::new(2, 1));
-    for raises in [true, false] {
+    for (raises, reordered) in [(true, false), (true, true), (false, false)] {
         let (mut apps, mut reactor) = covered_tile();
         assert!(hover_focuses(&mut apps, &mut reactor, tile));
         if raises {
-            raise_itself(&mut reactor, tile, float);
+            raise_itself(&mut reactor, tile, float, reordered);
         } else {
             let id = reactor.test_window_server_id(tile);
             reactor.handle_event(Event::WindowServerUnhidden(id));
@@ -8487,12 +8494,12 @@ fn hover_leaves_a_covered_window_alone_once_its_app_raised_it() {
 #[test]
 fn a_window_that_raises_itself_takes_focus_when_uncovered_or_asked() {
     let (tile, float) = (WindowId::new(1, 1), WindowId::new(2, 1));
-    for case in ["moved away", "closed", "unknown order", "command"] {
+    for case in ["moved away", "closed", "unknown order", "parked", "command"] {
         let (mut apps, mut reactor) = covered_tile();
         assert!(hover_focuses(&mut apps, &mut reactor, tile));
         // The pointer can leave before the app raises its window.
         assert!(hover_focuses(&mut apps, &mut reactor, float));
-        raise_itself(&mut reactor, tile, float);
+        raise_itself(&mut reactor, tile, float, false);
         assert!(!hover_focuses(&mut apps, &mut reactor, tile), "{case}");
         match case {
             "moved away" => {
@@ -8501,6 +8508,21 @@ fn a_window_that_raises_itself_takes_focus_when_uncovered_or_asked() {
             }
             "closed" => set_window_order(&reactor, &[tile]),
             "unknown order" => set_window_order(&reactor, &[float]),
+            "parked" => {
+                let space = SpaceId::new(1);
+                assert!(reactor.would_raise_itself(tile, space));
+                reactor.handle_test_layout_command(LayoutCommand::MoveWindowToWorkspace {
+                    workspace: WorkspaceSelector::Index(1),
+                    follow: false,
+                    window_id: None,
+                });
+                assert!(reactor.window_in_non_active_workspace(space, float));
+                let frame = &mut reactor.windows.window_mut(float).unwrap().frame_monotonic;
+                *frame = CGRect::new(CGPoint::new(997., 200.), frame.size);
+                assert!(!reactor.would_raise_itself(tile, space));
+                window_server::set_space_window_list_for_connection_override(None);
+                continue;
+            }
             _ => {
                 command(&mut reactor, tile);
                 let (_, focused, _) = finish_stacking(&mut apps, &mut reactor);
@@ -8521,6 +8543,8 @@ fn only_an_unexplained_raise_over_another_app_stops_hover_focus() {
         "unknown cover",
         "click",
         "click first",
+        "drop",
+        "drop first",
         "command",
         "too late",
         "same app",
@@ -8549,9 +8573,15 @@ fn only_an_unexplained_raise_over_another_app_stops_hover_focus() {
         if case == "click first" {
             reactor.handle_event(Event::FocusInput);
         }
+        if case == "drop first" {
+            reactor.handle_event(Event::MouseUp(crate::actor::drag::MouseButton::Left));
+        }
         assert!(hover_focuses(&mut apps, &mut reactor, tile), "{case}");
         match case {
             "click" => reactor.handle_event(Event::FocusInput),
+            "drop" => {
+                reactor.handle_event(Event::MouseUp(crate::actor::drag::MouseButton::Left));
+            }
             "command" => {
                 command(&mut reactor, tile);
                 finish_stacking(&mut apps, &mut reactor);

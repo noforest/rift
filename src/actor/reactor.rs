@@ -292,6 +292,8 @@ pub enum Event {
     WindowServerHidden(WindowServerId),
     #[serde(skip)]
     WindowServerUnhidden(WindowServerId),
+    #[serde(skip)]
+    WindowServerReordered(WindowServerId),
     /// The AXUIElement became invalid, but that is not proof that its native
     /// WindowServer window was destroyed. This commonly happens before macOS
     /// publishes sleep/session lifecycle notifications.
@@ -1219,6 +1221,11 @@ impl Reactor {
                 self.release_parks(Instant::now());
                 return;
             }
+            Event::WindowServerReordered(wsid) => {
+                // An app that raises its window does not always unhide it too.
+                self.learn_self_raise(wsid);
+                return;
+            }
             Event::Query(req) => {
                 if matches!(
                     req,
@@ -1348,6 +1355,7 @@ impl Reactor {
                 | Event::WindowClosed(..)
                 | Event::WindowServerHidden(..)
                 | Event::WindowServerUnhidden(..)
+                | Event::WindowServerReordered(..)
                 | Event::WindowServerFocusChanged(..)
                 | Event::MouseMoved(..)
                 | Event::MouseMovedToEmptyDisplay(..)
@@ -1419,6 +1427,10 @@ impl Reactor {
             return;
         }
         self.expire_focus(Instant::now());
+        // Dropping something on a window raises it on release, however long the press.
+        if matches!(event, Event::MouseUp(_)) {
+            self.expect_input_raise();
+        }
         if matches!(event, Event::KeyboardInput) {
             self.suppress_auto_workspace_switch_until_input = false;
             self.workspace_switch_manager.clear_auto_rollback();

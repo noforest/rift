@@ -346,9 +346,14 @@ impl Dispatcher {
                     SpaceId::new(space_id),
                 ));
             }
-            CGSEventType::Known(
-                KnownCGSEvent::WindowReordered | KnownCGSEvent::WorkspaceDidChange,
-            )
+            CGSEventType::Known(KnownCGSEvent::WindowReordered) => {
+                focus_wake.notify();
+                if let Some(window_id) = evt.window_id {
+                    let wsid = WindowServerId::new(window_id);
+                    events_tx.send(Event::WindowServerReordered(wsid));
+                }
+            }
+            CGSEventType::Known(KnownCGSEvent::WorkspaceDidChange)
             | CGSEventType::Known(KnownCGSEvent::WindowManagerSpaceFrontConnectionChanged)
             | CGSEventType::Known(KnownCGSEvent::WindowManagerGlobalFrontConnectionChanged) => {
                 focus_wake.notify()
