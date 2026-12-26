@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use rift_protocol::WindowClaimFlags;
 
 use crate::actor::app::WindowId;
@@ -56,6 +58,8 @@ pub struct WindowRecord {
     rule_suppresses_ffm: bool,
     floating_display_geometry: Option<FloatingDisplayGeometry>,
     claim: Option<WindowClaim>,
+    /// When Rift first saw it. Windows found together, as at launch, share it.
+    opened_at: Option<Instant>,
 }
 
 /// The Mach client port (session) holding external claims.
@@ -1112,6 +1116,16 @@ impl WindowStore {
         if window.and_then(|wid| self.workspace_for_window(wid)).is_none() {
             self.server_record_mut(wsid).appeared_on = workspace;
         }
+    }
+
+    pub(crate) fn note_opened(&mut self, window: WindowId, at: Instant) {
+        if let Some(record) = self.windows.get_mut(&window) {
+            record.opened_at = Some(at);
+        }
+    }
+
+    pub(crate) fn opened_at(&self, window: WindowId) -> Option<Instant> {
+        self.record(window)?.opened_at
     }
 
     pub(crate) fn take_appeared_on(&mut self, window: WindowId) -> Option<VirtualWorkspaceId> {

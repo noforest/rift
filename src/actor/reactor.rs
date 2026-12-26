@@ -92,6 +92,9 @@ const MOUSE_FOCUS_WINDOW_HOLD: Duration = Duration::from_secs(2);
 /// How long an app refused the keyboard may take to show its window.
 const REFUSAL_HOLD: Duration = Duration::from_secs(3);
 
+/// How long after a window opens an older one that closes counts as replaced by it.
+const REPLACEMENT_HOLD: Duration = Duration::from_secs(3);
+
 pub use query::ReactorQueryHandle;
 
 pub(crate) use crate::model::reactor::{AppState, WindowState};
@@ -1809,8 +1812,10 @@ impl Reactor {
                         && self.windows.window(closed).is_some_and(|w| !w.info.is_minimized)
                         && !self.window_in_non_active_workspace(reported_space, closed)
                         && self.is_ordered_out(closed)
-                        && self.has_own_place(reported_space, window)
+                        && self.has_own_place(reported_space, window, closed)
                     {
+                        // The close can go unreported: find out if the window is still there.
+                        self.request_window_inventory(closed.pid);
                         return Ok(());
                     }
                 }
@@ -4517,6 +4522,7 @@ impl Reactor {
         for wid in retired {
             self.retire_window(changes, wid);
         }
+        let observed_at = Instant::now();
         let mut new_window_ids = Vec::new();
         let mut resumed = HashSet::default();
         for (wid, info) in new {
@@ -4526,7 +4532,7 @@ impl Reactor {
             {
                 self.transient_focus.ax(id, wid.pid, &info, space);
             }
-            let (new, returned) = self.observe_ax_window(changes, wid, info);
+            let (new, returned) = self.observe_ax_window(changes, wid, info, observed_at);
             if new {
                 new_window_ids.push(wid);
             }
@@ -6129,10 +6135,14 @@ impl Reactor {
             && self.best_space_for_window_id(wid) == Some(space)
     }
 
-    /// Whether `window` is already shown on the active workspace, unlike a native tab about to
-    /// replace another.
-    fn has_own_place(&self, space: SpaceId, window: WindowId) -> bool {
-        self.windows.is_visible_admitted(window)
+    /// Whether `window` is already shown on the active workspace, unlike a native tab or a window
+    /// just opened to replace `closed`, such as the main window after a splash screen.
+    fn has_own_place(&self, space: SpaceId, window: WindowId, closed: WindowId) -> bool {
+        let opened = self.windows.opened_at(window);
+        let replaces = opened > self.windows.opened_at(closed)
+            && opened.is_some_and(|at| at.elapsed() < REPLACEMENT_HOLD);
+        !replaces
+            && self.windows.is_visible_admitted(window)
             && self.is_workspace_focus_candidate(space, window)
             && self.layout_manager.layout_engine.space_with_window(window) == Some(space)
     }
@@ -6209,7 +6219,7 @@ impl Reactor {
                     .unwrap_or(native);
                 if successor != wid
                     && !self.window_in_non_active_workspace(space, successor)
-                    && !self.has_own_place(space, successor)
+                    && !self.has_own_place(space, successor, wid)
                 {
                     if !self.windows.contains_window(successor) {
                         self.request_window_inventory(successor.pid);
@@ -6432,6 +6442,12 @@ impl Reactor {
         pid: pid_t,
         spaces: &HashMap<WindowId, (Option<SpaceId>, Option<SpaceId>)>,
     ) -> Option<(SpaceId, WindowId)> {
+        // Rift is moving focus: what macOS reports is out of date.
+        if self.focus.pending().is_some()
+            || matches!(self.refocus_state, RefocusState::Pending(..))
+        {
+            return None;
+        }
         let window = self.main_window().filter(|window| window.pid == pid)?;
         let &(authoritative, discovery) = spaces.get(&window)?;
         let space = authoritative.or_else(|| {

@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use tracing::{debug, warn};
 
 use super::{Changes, Presentation, REFUSAL_HOLD, Reactor, RefocusState, utils};
@@ -205,7 +207,7 @@ impl Reactor {
         if let Some(native) = native {
             self.windows.track_window_server_info(native);
         }
-        self.observe_ax_window(changes, wid, info);
+        self.observe_ax_window(changes, wid, info, Instant::now());
         // Rift stops listening to a closed window, so its reopening goes unreported.
         if let Some(native) = native.filter(|info| window_server::window_is_ordered_in(info.id)) {
             self.windows.mark_window_visible(native.id);
@@ -220,6 +222,7 @@ impl Reactor {
         changes: &mut Changes,
         wid: WindowId,
         info: WindowInfo,
+        observed_at: Instant,
     ) -> (bool, bool) {
         if let Some(old) = self.windows.record(wid).and_then(|r| r.window_server_id())
             && Some(old) != info.sys_id
@@ -243,6 +246,7 @@ impl Reactor {
             (false, restored, geometry_changed)
         } else {
             self.windows.insert_window(wid, info.into());
+            self.windows.note_opened(wid, observed_at);
             (true, false, false)
         };
         if minimized || restored {

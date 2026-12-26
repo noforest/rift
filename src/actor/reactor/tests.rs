@@ -11801,6 +11801,162 @@ fn closing_a_tile_focuses_the_one_that_takes_its_place_when_macos_picks_a_hidden
 }
 
 #[test]
+fn window_replacing_the_one_that_opened_it_keeps_focus() {
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let (old, new) = (WindowId::new(1, 1), WindowId::new(1, 2));
+    for others in 1..=3 {
+        for focused_first in [false, true] {
+            // A window opened long ago is a sibling like any other.
+            for just_opened in [true, false] {
+                let (mut apps, mut reactor) = test_context();
+                apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+                apps.make_app_and_settle(&mut reactor, 2, make_windows(others));
+                reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+                    workspace: None,
+                    mode: LayoutMode::MasterStack,
+                });
+                come_forward(&mut reactor, space, old);
+                apps.simulate_until_quiet(&mut reactor);
+                let id = WindowServerId::new(10_002);
+                window_server::set_window_ordered_in_override(id, Some(true));
+                window_server::set_window_spaces_override(id, Some(vec![space.get()]));
+                let info = make_window_info(screen, Some(id), "Main", None);
+                let native = WindowServerInfo {
+                    id,
+                    pid: 1,
+                    layer: 0,
+                    frame: screen,
+                    min_frame: CGSize::ZERO,
+                    max_frame: CGSize::ZERO,
+                    attributes: Default::default(),
+                };
+                reactor.handle_event(Event::WindowCreated(new, info, Some(native), None));
+                apps.simulate_until_quiet(&mut reactor);
+                assert!(reactor.has_own_place(space, new, new));
+                if !just_opened {
+                    let at = Instant::now().checked_sub(Duration::from_secs(9)).unwrap();
+                    reactor.windows.note_opened(new, at);
+                }
+                reactor.handle_event(Event::WindowServerFocusChanged(old, space, None));
+                reactor.handle_event(Event::FocusInput);
+                let mut tiles = test_layout(&mut reactor, space, screen);
+                let index = tiles.iter().position(|(wid, _)| *wid == old).unwrap();
+                tiles.remove(index);
+                let next = tiles.get(index).or(tiles.last()).map(|(wid, _)| *wid);
+
+                reactor.native_focus_for_removal = Some(WindowId::new(1, id.as_u32()));
+                let closed = Event::WindowClosed(reactor.test_window_server_id(old));
+                let focused = Event::WindowServerFocusChanged(new, space, None);
+                reactor.handle_events(if focused_first {
+                    vec![focused, closed]
+                } else {
+                    vec![closed, focused]
+                });
+                apps.simulate_until_quiet(&mut reactor);
+                let context = format!("{others}, {focused_first}, {just_opened}");
+                let expected = if just_opened { Some(new) } else { next };
+                let engine = &reactor.layout_manager.layout_engine;
+                assert_eq!(engine.focused_window(), expected, "{context}");
+                window_server::set_window_ordered_in_override(id, None);
+                window_server::set_window_spaces_override(id, None);
+            }
+        }
+    }
+}
+
+#[test]
+fn closing_windows_just_after_opening_them_keeps_macos_choice_only_if_it_is_newer() {
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    for newest_first in [true, false] {
+        let (mut apps, mut reactor) = test_context();
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(5));
+        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+            workspace: None,
+            mode: LayoutMode::MasterStack,
+        });
+        apps.simulate_until_quiet(&mut reactor);
+        reactor.handle_event(Event::ApplicationGloballyActivated(1));
+        let start = Instant::now().checked_sub(Duration::from_millis(100)).unwrap();
+        for idx in 1..=5 {
+            let at = start + Duration::from_millis(10 * u64::from(idx));
+            reactor.windows.note_opened(WindowId::new(1, idx), at);
+        }
+        for step in 0..4 {
+            let (closed, native) = if newest_first { (5 - step, 1) } else { (1 + step, 5) };
+            let (closed, native) = (WindowId::new(1, closed), WindowId::new(1, native));
+            reactor.handle_event(Event::WindowServerFocusChanged(closed, space, None));
+            apps.simulate_until_quiet(&mut reactor);
+            let mut tiles = test_layout(&mut reactor, space, screen);
+            let index = tiles.iter().position(|(wid, _)| *wid == closed).unwrap();
+            tiles.remove(index);
+            let next = tiles.get(index).or(tiles.last()).map(|(wid, _)| *wid);
+            let native_wsid = reactor.test_window_server_id(native).as_u32();
+            reactor.native_focus_for_removal = Some(WindowId::new(1, native_wsid));
+            reactor.handle_event(Event::WindowServerFocusChanged(native, space, None));
+            let wsid = reactor.test_window_server_id(closed);
+            reactor.handle_event(Event::WindowClosed(wsid));
+            apps.simulate_until_quiet(&mut reactor);
+            let expected = if newest_first { next } else { Some(native) };
+            let engine = &reactor.layout_manager.layout_engine;
+            assert_eq!(engine.focused_window(), expected, "{newest_first}, {step}");
+        }
+    }
+}
+
+#[test]
+fn focus_leaves_a_tile_whose_close_goes_unreported() {
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    // The app no longer has the window, still has it, or answers after its close was reported.
+    for case in ["retired", "ordered out", "late"] {
+        let (mut apps, mut reactor) = test_context();
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(3));
+        reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+            workspace: None,
+            mode: LayoutMode::MasterStack,
+        });
+        apps.simulate_until_quiet(&mut reactor);
+        let tiles = test_layout(&mut reactor, space, screen);
+        let [(closed, _), (next, _), (native, _)] = tiles[..] else { panic!("{tiles:?}") };
+        come_forward(&mut reactor, space, closed);
+        apps.simulate_until_quiet(&mut reactor);
+        reactor.handle_event(Event::FocusInput);
+        let wsid = reactor.test_window_server_id(native).as_u32();
+        reactor.native_focus_for_removal = Some(WindowId::new(1, wsid));
+        apps.requests();
+
+        reactor.handle_event(Event::WindowServerFocusChanged(native, space, None));
+        assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(closed), "{case}");
+        let token = apps.requests().into_iter().find_map(|request| match request {
+            Request::RefreshWindowInventory(token) => Some(token),
+            _ => None,
+        });
+        let mut known_visible = vec![next, native];
+        match case {
+            "ordered out" => known_visible.push(closed),
+            "late" => {
+                let wsid = reactor.test_window_server_id(closed);
+                reactor.handle_event(Event::WindowClosed(wsid));
+            }
+            _ => {}
+        }
+        reactor.handle_event(Event::WindowsDiscovered {
+            pid: 1,
+            token: token.expect("the app is asked for its windows"),
+            successful: true,
+            new: vec![],
+            known_visible,
+        });
+        apps.simulate_until_quiet(&mut reactor);
+        let expected = if case == "ordered out" { native } else { next };
+        let engine = &reactor.layout_manager.layout_engine;
+        assert_eq!(engine.focused_window(), Some(expected), "{case}");
+    }
+}
+
+#[test]
 fn minimizing_a_tile_keeps_the_focus_macos_chose() {
     let (minimized, native) = (WindowId::new(1, 1), WindowId::new(1, 3));
     for focus_first in [false, true] {
