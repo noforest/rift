@@ -1229,8 +1229,8 @@ pub(crate) fn make_key_window_in_place(
         event[0x8a] = 0x02;
         event[0x3c..0x40].copy_from_slice(&main.0.to_le_bytes());
         cg_ok(unsafe { SLPSPostEventRecordTo(&psn, event.as_ptr()) })?;
-        // Some apps mix up the two records without a pause. AutoRaise waits as long.
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        // Some apps mix up the two records without a pause. A busy Qt app needs over 10 ms.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         if !is_front() {
             // Another app came forward meanwhile: it keeps the keyboard.
             return Err(CGError::Failure);

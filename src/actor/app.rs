@@ -127,6 +127,9 @@ const WINDOW_ANIMATION_NOTIFICATIONS: &[AxNotificationKind] = &[
 
 const POST_ANIMATION_ECHO_GRACE: Duration = Duration::from_millis(150);
 
+/// How long a busy app can take to give the keyboard to another of its windows.
+const KEY_WINDOW_TIMEOUT: Duration = Duration::from_millis(250);
+
 /// An identifier representing a window.
 ///
 /// This identifier is only valid for the lifetime of the process that owns it.
@@ -2317,6 +2320,25 @@ impl State {
         }
     }
 
+    /// The window that still has the keyboard once the app had time to give it to `wid`.
+    fn key_window_instead_of(
+        &self,
+        wid: WindowId,
+        authority: &FocusAuthority,
+    ) -> Option<WindowServerId> {
+        let start = Instant::now();
+        loop {
+            let key = self.id(&self.app.focused_window().ok()?).ok()?;
+            if key == wid || !authority.is_current() {
+                return None;
+            }
+            if start.elapsed() >= KEY_WINDOW_TIMEOUT {
+                return self.windows.get(&key)?.window_server_id;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn focus_window(
         &mut self,
         wid: WindowId,
@@ -2353,7 +2375,18 @@ impl State {
                 let result = if in_place {
                     let main = self.main_window.and_then(|main| self.windows.get(&main));
                     let main = main.and_then(|main| main.window_server_id).unwrap_or(server);
-                    window_server::make_key_window_in_place(self.pid, server, main, authorized)
+                    let made_key =
+                        window_server::make_key_window_in_place(self.pid, server, main, authorized);
+                    // A busy app can still mix up the two records.
+                    if made_key.is_ok()
+                        && self.is_frontmost
+                        && let Some(key) = self.key_window_instead_of(wid, authority)
+                    {
+                        debug!(?wid, "The app kept its key window; asking again");
+                        window_server::make_key_window_in_place(self.pid, server, key, authorized)
+                    } else {
+                        made_key
+                    }
                 } else {
                     window_server::make_key_window_while(self.pid, server, authorized)
                 };
