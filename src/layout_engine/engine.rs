@@ -14,7 +14,8 @@ use crate::common::config::{LayoutMode, LayoutSettings, WindowInsertionPoint, Wo
 use crate::layout_engine::LayoutSystem;
 use crate::layout_engine::floating::FloatingFullscreenKind;
 use crate::layout_engine::systems::{
-    Focus, GroupEdit, LayoutEdit, WindowChange, WindowLayoutConstraints, WindowQuery,
+    FloatingLayoutSystem, Focus, GroupEdit, LayoutEdit, WindowChange, WindowLayoutConstraints,
+    WindowQuery,
 };
 use crate::model::app_rules::{AppRuleFrame, AppRuleOutcome, AppRuleResize, AppRuleWorkspaceFocus};
 use crate::model::virtual_workspace::{VirtualWorkspaceId, WorkspaceContext, WorkspaceStore};
@@ -22,6 +23,7 @@ use crate::model::{
     AppRuleEffects, AppRuleEngine, AppRuleResult, FloatingPositionStore, WindowRuleContext,
     WindowStore, WindowVisibility,
 };
+use crate::sys::geometry::{IsWithin, frame_on_display};
 use crate::sys::screen::SpaceId;
 
 mod persistence;
@@ -2511,6 +2513,8 @@ impl LayoutEngine {
             _ => None,
         };
         if let Some(options) = floating_options {
+            // Without options, a tile keeps its size and is centered.
+            let keeps_size = matches!(command, LayoutCommand::ToggleWindowFloating);
             if let Some(window) = self.focused_window {
                 window_store.clear_floating_display_geometry(window);
             }
@@ -2550,13 +2554,11 @@ impl LayoutEngine {
                     self.floating.add_active(space, wid.pid, wid);
                     if let Some((ws_id, _)) = self.workspaces.active_layout_for_space(space) {
                         self.workspaces[ws_id].layout_system.update(WindowChange::Remove(wid));
-                        if options != ToggleWindowFloatingOptions::default()
-                            && let (Some(center), Some(size), Some(current)) = (
-                                visible_space_frames.get(&space).map(|frame| frame.mid()),
-                                self.workspaces[ws_id].layout_state.active_size(),
-                                window_store.window(wid).map(|window| window.frame_monotonic),
-                            )
-                        {
+                        if let (Some(center), Some(size), Some(current)) = (
+                            visible_space_frames.get(&space).map(|frame| frame.mid()),
+                            self.workspaces[ws_id].layout_state.active_size(),
+                            window_store.window(wid).map(|window| window.frame_monotonic),
+                        ) {
                             let screen = CGRect::new(
                                 CGPoint::new(
                                     center.x - size.width / 2.0,
@@ -2564,12 +2566,21 @@ impl LayoutEngine {
                                 ),
                                 size,
                             );
-                            let frame = requested_floating_frame(
-                                current,
-                                screen,
-                                options.center,
-                                options.size,
-                            );
+                            let frame = if keeps_size {
+                                self.floating_positions.get(ws_id, wid).unwrap_or_else(|| {
+                                    requested_floating_frame(current, screen, true, None)
+                                })
+                            } else if options == ToggleWindowFloatingOptions::default() {
+                                self.default_floating_frame(window_store, space, wid, screen)
+                                    .unwrap_or(current)
+                            } else {
+                                requested_floating_frame(
+                                    current,
+                                    screen,
+                                    options.center,
+                                    options.size,
+                                )
+                            };
                             self.floating_positions.store(ws_id, wid, frame);
                         }
                     } else {
@@ -3037,7 +3048,9 @@ impl LayoutEngine {
         let center = screen.mid();
         let floating_frame = |window, candidate: Option<CGRect>| {
             candidate
+                .or_else(|| get_window_frame(window))
                 .filter(|rect| !HiddenWindowPlacement::is_hidden(parking, *rect, all_screens))
+                .or_else(|| window_store.remembered_floating_frame(window, screen))
                 .unwrap_or_else(|| {
                     let size = get_window_frame(window)
                         .map_or(CGSize::new(500.0, 500.0), |frame| frame.size);
@@ -3998,6 +4011,67 @@ impl LayoutEngine {
             || self.workspaces.workspaces.values().any(|ws| {
                 matches!(&ws.layout_system, LayoutSystemKind::Floating(system) if system.contains_floating_window(window_id))
             })
+    }
+
+    /// Whether `window` floats on the shown workspace at its own size, not in fullscreen.
+    pub(crate) fn has_own_floating_frame(
+        &self,
+        windows: &WindowStore,
+        space: SpaceId,
+        window: WindowId,
+    ) -> bool {
+        self.is_window_floating(window)
+            && self.floating.fullscreen_kind(window).is_none()
+            && self.is_active_workspace_window(windows, space, window)
+            // Ordered out, as during the transition to native fullscreen.
+            && windows
+                .record(window)
+                .is_some_and(|record| record.visibility() != WindowVisibility::Hidden)
+            && !self.workspaces.active_layout_for_space(space).is_some_and(|(id, layout)| {
+                matches!(&self.workspaces[id].layout_system, LayoutSystemKind::Floating(system)
+                    if system.is_fullscreen(layout, window))
+            })
+    }
+
+    /// Where a tile goes when it is made floating without a requested place or size.
+    fn default_floating_frame(
+        &self,
+        windows: &WindowStore,
+        space: SpaceId,
+        window: WindowId,
+        screen: CGRect,
+    ) -> Option<CGRect> {
+        let state = windows.window(window)?;
+        let resizable = state.info.is_resizable;
+        let mut frame = windows.remembered_floating_frame(window, screen).unwrap_or_else(|| {
+            // The size it opened with, which can be a tile's if Rift was restarted.
+            let opened = state.info.frame.size;
+            let size = if !resizable {
+                state.frame_monotonic.size
+            } else if opened.height > 0.0 && opened.height < screen.size.height * 0.9 {
+                opened
+            } else {
+                let limits = self.window_layout_constraints.windows.get(&window);
+                FloatingLayoutSystem::default_frame(screen, limits.copied().unwrap_or_default())
+                    .size
+            };
+            frame_on_display(CGRect::new(CGPoint::ZERO, size), None, screen, CGSize::ZERO)
+        });
+        let siblings: Vec<_> = self
+            .active_floating_windows_in_workspace(windows, space)
+            .into_iter()
+            .filter(|other| *other != window && other.pid == window.pid)
+            .filter_map(|other| Some(windows.window(other)?.frame_monotonic.origin))
+            .collect();
+        for _ in &siblings {
+            if !siblings.iter().any(|origin| origin.is_within(1.0, frame.origin)) {
+                break;
+            }
+            frame.origin.x += 24.0;
+            frame.origin.y += 24.0;
+            frame = frame_on_display(frame, Some(screen), screen, frame.size);
+        }
+        Some(frame)
     }
 
     /// Requested geometry is presentation intent, never native membership evidence.

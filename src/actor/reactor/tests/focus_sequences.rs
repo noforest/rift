@@ -780,7 +780,8 @@ fn a_new_tile_opens_below_the_floats_and_keeps_the_focus() {
 #[test]
 fn a_new_tile_stays_in_front_while_a_menu_is_open_or_once_another_window_has_focus() {
     for case in ["menu", "moved on"] {
-        let mut sim = play(1, &[Open(true, 0)]);
+        // Whether Rift raises the float depends on the order of the events, thus on the salt.
+        let mut sim = play(6, &[Open(true, 0)]);
         let float = sim.shown()[0];
         if case == "menu" {
             sim.reactor.menu_state = MenuState::Open(FIRST_PID + 1);

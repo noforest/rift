@@ -110,6 +110,7 @@ impl Reactor {
                 self.layout_manager
                     .layout_engine
                     .store_floating_position(workspace, window, frame);
+                self.remember_floating_frame(window, frame);
             }
             return;
         }
@@ -201,6 +202,9 @@ impl Reactor {
             {
                 changes.move_between(owner, space, Presentation::Animated);
             }
+        }
+        if landing == Some(space) && !source.last_frame.same_as(source.origin_frame) {
+            self.remember_floating_frame(window, source.last_frame);
         }
         // A completed drag has placement intent, not native membership. Use the
         // transfer fence for late snapshots and any queued modifier-frame writes.

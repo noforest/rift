@@ -19,11 +19,12 @@ use rift_wm::actor::spaces::SpacesActor;
 use rift_wm::actor::stack_line::StackLine;
 use rift_wm::actor::window_notify as window_notify_actor;
 use rift_wm::actor::wm_controller::{self, WmController};
-use rift_wm::common::config::{Config, config_file, restore_file};
+use rift_wm::common::config::{Config, config_file, floating_file, restore_file};
 use rift_wm::common::log;
 use rift_wm::common::util::execute_startup_commands;
 use rift_wm::ipc;
 use rift_wm::layout_engine::LayoutEngine;
+use rift_wm::model::AppFrames;
 use rift_wm::model::tx_store::WindowTxStore;
 use rift_wm::sys::accessibility::ensure_accessibility_permission;
 use rift_wm::sys::executor::Executor;
@@ -244,6 +245,7 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Rift
     let (reactor, startup_ready) = Reactor::spawn(
         config.clone(),
         layout,
+        AppFrames::load(floating_file()),
         reactor::Record::new(opt.record.as_deref()),
         input_tx.clone(),
         broadcast_tx.clone(),

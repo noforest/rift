@@ -447,6 +447,8 @@ pub struct Reactor {
     active_spaces: HashSet<SpaceId>,
     startup_ready: Option<oneshot::Sender<()>>,
     pub animation_tx: Option<AnimationSender>,
+    /// `Changes::direct` of the operation being committed.
+    direct_window: Option<WindowId>,
     viewport_gesture: Option<gesture::ViewportSession>,
     presentations: HashMap<SpaceId, animation::ViewportHandle>,
     #[cfg(test)]
@@ -461,6 +463,7 @@ impl Reactor {
     pub fn spawn(
         config: Config,
         layout_engine: LayoutEngine,
+        app_frames: crate::model::AppFrames,
         record: Record,
         input_tx: input::Sender,
         broadcast_tx: BroadcastSender,
@@ -481,6 +484,7 @@ impl Reactor {
             window_notify,
             one_space,
         );
+        reactor.windows.app_frames = app_frames;
         reactor.startup_ready = Some(ready_tx);
         reactor.drag_manager.native_motion_active = native_motion_active;
         reactor.channels.input_tx = Some(input_tx);
@@ -573,6 +577,7 @@ impl Reactor {
             active_spaces: HashSet::default(),
             startup_ready: None,
             animation_tx: None,
+            direct_window: None,
             viewport_gesture: None,
             presentations: HashMap::default(),
             #[cfg(test)]
@@ -3210,7 +3215,9 @@ impl Reactor {
         });
         changes.refresh_menu |= self.urgent_windows.len() != marked;
         let arrange = !blocked && changes.has_layouts();
+        self.direct_window = changes.direct;
         let layout_changed = arrange && self.commit_layouts(&mut changes);
+        self.direct_window = None;
         if arrange && dragging {
             self.refresh_active_drag_scene();
         }

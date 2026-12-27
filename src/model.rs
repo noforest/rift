@@ -1,3 +1,4 @@
+pub mod app_frames;
 pub mod app_rules;
 pub mod floating_position_store;
 pub mod hidden_window_placement;
@@ -7,6 +8,7 @@ pub mod tree;
 pub mod tx_store;
 pub mod virtual_workspace;
 pub mod window_store;
+pub use app_frames::AppFrames;
 pub use app_rules::{
     AppRuleDecision, AppRuleEffects, AppRuleEngine, AppRuleRejection, AppRuleResult,
     WindowRuleContext,

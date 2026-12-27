@@ -669,6 +669,7 @@ impl AnimationManager {
             let animated = animate_camera
                 && is_active
                 && !new_tile
+                && reactor.direct_window != Some(wid)
                 && !write.needs_full_retry()
                 && !(write.is_interactive_resize() && current_frame.same_as(target_frame));
             let hidden = cover.is_some_and(|(cw, _, _, hides)| {

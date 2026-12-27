@@ -1,6 +1,7 @@
 use objc2_core_foundation::CGRect;
 
 use super::super::*;
+use crate::model::HiddenWindowPlacement;
 use crate::sys::event::MouseState;
 
 #[derive(Debug)]
@@ -130,6 +131,36 @@ impl Reactor {
         });
     }
 
+    /// Only for a frame that the user or the app chose, never one that Rift computed.
+    pub(in crate::actor::reactor) fn remember_floating_frame(
+        &mut self,
+        wid: WindowId,
+        frame: CGRect,
+    ) {
+        if self.is_own_floating_frame(wid, frame) {
+            self.windows.remember_floating_frame(wid, frame);
+        }
+    }
+
+    /// Whether `frame` is where `wid` floats, not a parked or fullscreen frame.
+    pub(in crate::actor::reactor) fn is_own_floating_frame(
+        &self,
+        wid: WindowId,
+        frame: CGRect,
+    ) -> bool {
+        let Some(space) = self.assigned_space_for_window_id(wid) else {
+            return false;
+        };
+        let Some(screen) = self.space_state.screen_by_space(space) else {
+            return false;
+        };
+        let physical = |screen| self.layout_manager.parking_occluders.physical_bounds(screen);
+        let parking = HiddenWindowPlacement::parking_bounds(physical(screen), screen.frame);
+        let screens: Vec<_> = self.space_state.screens.iter().map(physical).collect();
+        self.layout_manager.layout_engine.has_own_floating_frame(&self.windows, space, wid)
+            && !HiddenWindowPlacement::is_hidden(parking, frame, &screens)
+    }
+
     pub(in crate::actor::reactor) fn handle_window_frame_changed(
         &mut self,
         changes: &mut Changes,
@@ -192,6 +223,7 @@ impl Reactor {
             self.layout_manager
                 .layout_engine
                 .store_floating_position(workspace, wid, new_frame);
+            self.remember_floating_frame(wid, new_frame);
         }
 
         if self.drag_manager.actor.update_native(wid, new_frame) {

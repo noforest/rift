@@ -45,6 +45,8 @@ pub(super) struct Changes {
     pub(super) selection_changed: Option<SpaceId>,
     pub(super) post_arrange_mouse_warp: Option<WindowId>,
     pub(super) drop_haptic: bool,
+    /// Goes to its frame at once while the others of the arrange are animated.
+    pub(super) direct: Option<WindowId>,
     pub(super) inventory_all: bool,
     pub(super) flush_inventory: bool,
     pub(super) inventory: Option<pid_t>,

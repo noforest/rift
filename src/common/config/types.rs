@@ -23,6 +23,7 @@ pub(super) const DEPRECATED_MAP: &[(&str, &str)] = &[
 
 pub fn data_dir() -> PathBuf { dirs::home_dir().unwrap().join(".rift") }
 pub fn restore_file() -> PathBuf { data_dir().join("layout.ron") }
+pub fn floating_file() -> PathBuf { data_dir().join("floating.ron") }
 pub fn config_file() -> PathBuf {
     dirs::home_dir().unwrap().join(".config").join("rift").join("config.toml")
 }

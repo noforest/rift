@@ -124,6 +124,13 @@ impl FloatingLayoutSystem {
             .collect()
     }
 
+    pub(crate) fn is_fullscreen(&self, layout: LayoutId, window: WindowId) -> bool {
+        let map = self.groups.map();
+        self.groups
+            .window_node(layout, window)
+            .is_some_and(|node| node.ancestors(map).any(|node| map.is_effectively_fullscreen(node)))
+    }
+
     fn members(&self, container: NodeId) -> Vec<WindowId> {
         container
             .traverse_preorder(self.groups.map())
@@ -237,7 +244,7 @@ impl FloatingLayoutSystem {
             })
     }
 
-    fn default_frame(screen: CGRect, limits: WindowLayoutConstraints) -> CGRect {
+    pub(crate) fn default_frame(screen: CGRect, limits: WindowLayoutConstraints) -> CGRect {
         let limits = limits.normalized();
         let dimension = |value: f64, horizontal| {
             if let Some(fixed) = limits.fixed_for_axis(horizontal) {

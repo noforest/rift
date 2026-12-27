@@ -39,6 +39,10 @@ fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
 }
 
 impl LayoutEngine {
+    pub(crate) fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+        write_atomically(path, contents)
+    }
+
     /// Check that a layout file can be loaded, without building an engine from it.
     pub fn validate_file(path: PathBuf) -> anyhow::Result<()> {
         PersistedLayout::read(&path).map(|_| ())

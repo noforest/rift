@@ -15,6 +15,10 @@ impl Reactor {
         command_space: Option<SpaceId>,
         swipe: bool,
     ) -> bool {
+        let toggles_floating = matches!(
+            cmd,
+            LayoutCommand::ToggleWindowFloating | LayoutCommand::ToggleWindowFloatingWithOptions(_)
+        );
         let single;
         let multiple;
         let visible_space_frames;
@@ -23,22 +27,24 @@ impl Reactor {
                 self.space_state.screen_by_space(space).map(|screen| (space, screen.frame))
             });
             single = space_frame.map(|(space, _)| space);
-            visible_space_frames =
-                if matches!(cmd, LayoutCommand::ToggleWindowFloatingWithOptions(_)) {
-                    space_frame.into_iter().collect()
-                } else {
-                    HashMap::default()
-                };
+            visible_space_frames = if toggles_floating {
+                space_frame.into_iter().collect()
+            } else {
+                HashMap::default()
+            };
             single.as_slice()
         } else {
             (multiple, visible_space_frames) = self.visible_spaces_for_layout();
             &multiple
         };
         let is_move_node = matches!(cmd, LayoutCommand::MoveNode(_));
-        let toggles_floating = matches!(
-            cmd,
-            LayoutCommand::ToggleWindowFloating | LayoutCommand::ToggleWindowFloatingWithOptions(_)
-        );
+        let floated = toggles_floating
+            .then(|| self.layout_manager.layout_engine.focused_window())
+            .flatten()
+            .and_then(|window| Some((window, self.windows.window(window)?.frame_monotonic)))
+            .filter(|&(window, frame)| self.is_own_floating_frame(window, frame));
+        let toggles_directly =
+            cmd == LayoutCommand::ToggleWindowFloatingWithOptions(Default::default());
         let is_resize = matches!(
             cmd,
             LayoutCommand::ResizeWindowGrow(_)
@@ -276,6 +282,14 @@ impl Reactor {
             // A float made tiled is still in front of the others: have them raised over it.
             self.focus.restack = self.floats(space).collect();
             self.focus.restack.reverse();
+        }
+        if let Some((window, frame)) = floated
+            && !self.layout_manager.layout_engine.is_window_floating(window)
+        {
+            self.windows.keep_floating_frame(window, frame);
+        }
+        if toggles_directly {
+            changes.direct = response.focus_window;
         }
         // The focused window left: focus the next one as if it had closed.
         if let Some(space) = response.layout_space

@@ -17553,6 +17553,7 @@ fn display_refresh_reapplies_frames_when_macos_resized_windows_without_notificat
 }
 
 mod claims;
+mod floating_frames;
 mod floating_layout;
 mod focus_sequences;
 mod held_parks;

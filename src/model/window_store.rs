@@ -62,6 +62,8 @@ pub struct WindowRecord {
     claim: Option<WindowClaim>,
     /// When Rift first saw it. Windows found together, as at launch, share it.
     opened_at: Option<Instant>,
+    /// The last frame its user or its app gave it while floating.
+    floating_frame: Option<objc2_core_foundation::CGRect>,
 }
 
 /// The Mach client port (session) holding external claims.
@@ -191,6 +193,7 @@ pub struct WindowStore {
     native_fullscreen_original_window_by_current_window: HashMap<WindowId, WindowId>,
     native_fullscreen_original_window_by_window_server: HashMap<WindowServerId, WindowId>,
     claims: HashMap<ClaimOwner, Vec<WindowId>>,
+    pub(crate) app_frames: super::AppFrames,
 }
 
 /// Restored native lifecycle facts; placement and actor effects remain external.
@@ -875,6 +878,53 @@ impl WindowStore {
         }
     }
 
+    /// Remember `frame` for this session only, as Rift may have chosen it.
+    pub(crate) fn keep_floating_frame(
+        &mut self,
+        window: WindowId,
+        frame: objc2_core_foundation::CGRect,
+    ) {
+        if let Some(record) = self.windows.get_mut(&window) {
+            record.floating_frame = Some(frame);
+        }
+    }
+
+    pub(crate) fn remember_floating_frame(
+        &mut self,
+        window: WindowId,
+        frame: objc2_core_foundation::CGRect,
+    ) {
+        self.keep_floating_frame(window, frame);
+        let state = self.windows.get(&window).and_then(|record| record.state.as_ref());
+        if let Some(app) = state.and_then(|state| state.info.bundle_id.as_deref()) {
+            self.app_frames.record(app, frame);
+        }
+    }
+
+    /// The frame last given to this floating window, else to one of its app, inside `screen`.
+    pub(crate) fn remembered_floating_frame(
+        &self,
+        window: WindowId,
+        screen: objc2_core_foundation::CGRect,
+    ) -> Option<objc2_core_foundation::CGRect> {
+        let record = self.windows.get(&window)?;
+        let state = record.state.as_ref()?;
+        let mut frame = record
+            .floating_frame
+            .or_else(|| self.app_frames.get(state.info.bundle_id.as_deref()?))?;
+        let mut minimum = state.info.min_size.unwrap_or_default();
+        if !state.info.is_resizable {
+            frame.size = state.frame_monotonic.size;
+            minimum = frame.size;
+        }
+        Some(crate::sys::geometry::frame_on_display(
+            frame,
+            Some(screen),
+            screen,
+            minimum,
+        ))
+    }
+
     pub fn record(&self, window_id: WindowId) -> Option<&WindowRecord> {
         self.windows.get(&window_id)
     }
@@ -1496,6 +1546,7 @@ impl WindowStore {
             };
 
         let ax_invalidated = self.windows[&from].ax_invalidated;
+        let floating_frame = self.windows[&from].floating_frame;
 
         let target_workspace = self.windows.get(&to).and_then(|record| record.workspace);
 
@@ -1517,6 +1568,7 @@ impl WindowStore {
         target.visibility = visibility;
         target.pending_transfer = pending;
         target.floating_display_geometry = geom;
+        target.floating_frame = floating_frame.or(target.floating_frame);
         self.app_windows.entry(to.pid).or_default().insert(to);
 
         if let Some(source) = self.windows.get_mut(&from) {
@@ -1526,6 +1578,7 @@ impl WindowStore {
             source.rule_suppresses_ffm = false;
             source.pending_transfer = None;
             source.floating_display_geometry = None;
+            source.floating_frame = None;
         }
         if let Some(mut claim) = self.windows.get_mut(&from).and_then(|r| r.claim.take()) {
             self.unindex_claim(claim.owner, from);
