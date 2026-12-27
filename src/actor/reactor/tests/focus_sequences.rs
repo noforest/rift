@@ -28,6 +28,8 @@ const NOTIFY: pid_t = -2;
 enum Action {
     Hover(usize),
     Click(usize),
+    /// Focus a window outside Rift, as with Cmd+Tab, wherever the pointer is.
+    Activate(usize),
     Next,
     Prev,
     Switch(usize),
@@ -59,7 +61,7 @@ impl Rng {
     }
 
     fn step(&mut self) -> Step {
-        let action = match self.below(20) {
+        let action = match self.below(21) {
             0..=5 => Hover(self.below(8)),
             6 => Click(self.below(8)),
             7..=8 => Next,
@@ -70,6 +72,7 @@ impl Rng {
             15 if self.below(2) == 0 => Layout(LayoutMode::Floating),
             15 => Layout(LayoutMode::MasterStack),
             16..=18 => Open(self.below(2) == 0, self.below(4)),
+            19 => Activate(self.below(8)),
             _ => Close(self.below(8)),
         };
         Step { action, late: self.below(4) == 0, salt: self.0 }
@@ -507,6 +510,12 @@ impl Sim {
                     self.reactor.handle_loop_event(up);
                 }
             }
+            Activate(n) => {
+                let Some(window) = pick(n).filter(|&w| Some(w) != key) else { return Ok(()) };
+                target = Some(window);
+                self.reactor.handle_loop_event(Event::FocusInput);
+                self.make_key(window, true);
+            }
             Next | Prev | ToggleFloat | Move(_) if focused.is_none() => return Ok(()),
             Next | Prev => {
                 self.command(if matches!(step.action, Next) {
@@ -559,7 +568,7 @@ impl Sim {
         self.settled = !step.late;
         let race = std::mem::replace(
             &mut self.race,
-            step.late && matches!(step.action, Click(_) | Open(..) | Close(_)),
+            step.late && matches!(step.action, Click(_) | Activate(_) | Open(..) | Close(_)),
         );
         if step.late {
             self.obey();
@@ -654,6 +663,16 @@ impl Sim {
                 ));
             }
         }
+        // A focused tile stays below the floats. Raising a float of its own app takes the focus,
+        // and giving it back makes some apps raise the tile again: macOS allows no better there.
+        if let Some(tile) = self.key.filter(|&key| settled && !self.floats(key))
+            && !(tile.pid == SELF_RAISER
+                && shown.iter().any(|&w| w.pid == tile.pid && self.floats(w)))
+            && let Some(float) =
+                shown.iter().find(|&&w| self.floats(w) && self.above(w).contains(&tile))
+        {
+            return Err(format!("{rule} tile {tile:?} is in front of the float {float:?}"));
+        }
         // macOS allows no better when an app raises itself after the rest.
         if self.raised.is_some() && !(settled && matches!(action, Hover(_))) {
             return Ok(());
@@ -661,20 +680,14 @@ impl Sim {
         let chosen = match action {
             // Every window floats there already: the command does nothing.
             ToggleFloat if floating_layout => None,
-            Click(_) | Next | Prev | ToggleFloat | Open(..) => target,
+            Click(_) | Activate(_) | Next | Prev | ToggleFloat | Open(..) => target,
             _ => None,
         };
         if let Some(chosen) = chosen {
-            let tile = !matches!(action, Click(_)) && !self.floats(chosen);
+            let tile = !self.floats(chosen);
             let above = self.above(chosen);
             if above.iter().any(|&w| !tile || !self.floats(w)) {
                 return Err(format!("{rule} {chosen:?} is behind {above:?}"));
-            }
-            let settled = settled && matches!(action, Open(..) | ToggleFloat);
-            if let Some(float) = shown.iter().find(|&&w| {
-                tile && settled && self.floats(w) && self.above(w).contains(&chosen)
-            }) {
-                return Err(format!("{rule} tile {chosen:?} is in front of the float {float:?}"));
             }
         }
         let expected = match action {
@@ -694,10 +707,12 @@ impl Sim {
             _ if !settled => return Ok(()),
             _ => before,
         };
-        // A new tile puts the floats back above every tile, even one clicked over them. So does
-        // leaving the floating layout, where they were all alike.
-        let new_tile = matches!(action, Open(..) | ToggleFloat)
-            && target.is_some_and(|target| !self.floats(target))
+        // A new tile, or one that an input or a command picks, puts the floats back over the tiles.
+        // So does leaving the floating layout, where they were all alike.
+        let new_tile = matches!(
+            action,
+            Open(..) | ToggleFloat | Next | Prev | Click(_) | Activate(_)
+        ) && target.is_some_and(|target| !self.floats(target))
             || matches!(action, Layout(_)) && !floating_layout;
         let place = |window| expected.iter().position(|&w| w == window && chosen != Some(w));
         for &window in &shown {
@@ -774,6 +789,150 @@ fn a_new_tile_opens_below_the_floats_and_keeps_the_focus() {
             assert_eq!(order, [2, 1, 3]);
             assert_eq!(sim.raised, None, "focused again, the tile's app raised it");
         }
+    }
+}
+
+#[test]
+fn next_and_prev_reach_every_window_and_only_reorder_the_floats() {
+    let mut failures = Vec::new();
+    // Windows are numbered as they open. The second app raises its window once it is key.
+    let cases: [(&[Action], &[u32]); 5] = [
+        (&[Open(false, 0), Open(true, 0), Open(true, 0)], &[1]),
+        (&[Open(true, 0), Open(false, 0), Open(true, 0)], &[2]),
+        // The tile's app has a float too, the front one or not.
+        (&[Open(false, 0), Open(true, 0), Open(true, 2)], &[1]),
+        (&[Open(false, 0), Open(true, 1), Open(true, 0)], &[1]),
+        (&[Open(false, 0), Open(false, 0), Open(true, 0)], &[1, 2]),
+    ];
+    let id = |window: WindowId| window.idx.get();
+    for (actions, tiles) in cases {
+        for (salt, hurried) in (1..20).flat_map(|salt| [(salt, false), (salt, true)]) {
+            let mut sim = play(salt, actions);
+            sim.reorder();
+            // The floats take turns in any order, as long as it stays the same.
+            let mut cycle = Vec::new();
+            let mut order: Vec<_> = sim.shown().into_iter().map(id).collect();
+            for step in 0..14 {
+                let action = if step < 7 { Next } else { Prev };
+                // In a hurry, every other command comes before macOS reports the previous one.
+                let late = hurried && step % 2 == 0;
+                let result = sim.play(Step { action, late, salt: salt + step });
+                let engine = &sim.reactor.layout_manager.layout_engine;
+                let focused = id(engine.focused_window().unwrap());
+                let turn = if step < 7 { step } else { 15 - step } as usize % 3;
+                let again = step < 3 && cycle.contains(&focused);
+                if step < 3 {
+                    cycle.push(focused);
+                }
+                if !tiles.contains(&focused) {
+                    order.retain(|&window| window != focused);
+                    order.insert(0, focused);
+                }
+                let mut shown: Vec<_> = sim.shown().into_iter().map(id).collect();
+                // Tiles side by side have no visible order.
+                shown[3 - tiles.len()..].sort();
+                order[3 - tiles.len()..].sort();
+                let key = sim.key.map(id);
+                if result.is_err()
+                    || again
+                    || focused != cycle[turn]
+                    || !late && (key != Some(focused) || shown != order)
+                {
+                    failures.push(format!(
+                        "{actions:?}, hurried {hurried}, salt {salt}, step {step}: {result:?}, \
+                         {shown:?} with key {key:?}, expected {order:?} with {focused}, {cycle:?}"
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    window_server::set_space_window_list_for_connection_override(None);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_tile_stays_below_the_floats_when_clicked_or_back_on_screen() {
+    // In the second case, the tile's app raises it once it is key.
+    for opened in [[false, true, true], [true, false, true]] {
+        let open = opened.map(|floating| Open(floating, 0));
+        for end in [&[Click(2)][..], &[Click(2), Switch(1), Switch(0)], &[Click(2), Hover(0)]] {
+            for salt in 1..20 {
+                let before = play(salt, &open).shown();
+                let sim = play(salt, &[&open[..], end].concat());
+                assert_eq!(sim.shown(), before, "{opened:?}, {end:?}, salt {salt}");
+                let hovered = matches!(end.last(), Some(Hover(_)));
+                assert_eq!(sim.key, Some(before[if hovered { 0 } else { 2 }]));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tile_focused_outside_rift_stays_below_the_floats() {
+    // The float has its own app, or the tile's.
+    for app in [0, 1] {
+        for salt in 1..20 {
+            // The pointer stays on the float.
+            let actions = [Open(false, 0), Open(true, app), Hover(0), Activate(1)];
+            let mut sim = play(salt, &actions);
+            let [float, tile] = sim.shown()[..] else { panic!() };
+            assert_eq!(sim.key, Some(tile), "app {app}, salt {salt}");
+            assert!(sim.floats(float), "app {app}, salt {salt}");
+            sim.reorder();
+            for window in [float, tile] {
+                sim.hover(window);
+                sim.settle().unwrap();
+                assert_eq!((sim.shown(), sim.key), (vec![float, tile], Some(window)));
+            }
+            window_server::set_space_window_list_for_connection_override(None);
+        }
+    }
+}
+
+#[test]
+fn a_float_of_the_clicked_tile_s_app_comes_back_on_release() {
+    use crate::sys::event::{MouseState, TEST_MOUSE_STATE};
+
+    // Raising it takes the keyboard from the tile, even for a moment, so not during the press.
+    // The state that macOS tells can still be the one before the release.
+    for (salt, long_press, state) in (1..20).flat_map(|salt| {
+        [
+            (salt, false, MouseState::Up),
+            (salt, true, MouseState::Up),
+            (salt, false, MouseState::Down),
+        ]
+    }) {
+        let mut sim = play(salt, &[Open(false, 0), Open(true, 1)]);
+        let [float, tile] = sim.shown()[..] else { panic!() };
+        sim.reorder();
+        sim.hover(tile);
+        sim.settle().unwrap();
+        let (plans, mut submitted) = actor::channel();
+        sim.reactor.focus_plans = Some(plans);
+
+        TEST_MOUSE_STATE.set(Some(MouseState::Down));
+        sim.reactor.handle_loop_event(Event::FocusInput);
+        sim.make_key(tile, true);
+        sim.settle().unwrap();
+        assert!(submitted.try_recv().is_err(), "salt {salt}: focus moved during the press");
+        assert_eq!((sim.shown(), sim.key), (vec![tile, float], Some(tile)));
+        if long_press {
+            for (_, at) in &mut sim.reactor.focus.tiles_opened {
+                *at = at.checked_sub(Duration::from_secs(60)).unwrap();
+            }
+        }
+
+        TEST_MOUSE_STATE.set(Some(state));
+        let up = Event::MouseUp(crate::actor::drag::MouseButton::Left);
+        sim.reactor.handle_loop_event(up);
+        sim.settle().unwrap();
+        window_server::set_space_window_list_for_connection_override(None);
+        assert_eq!(
+            (sim.shown(), sim.key),
+            (vec![float, tile], Some(tile)),
+            "salt {salt}, long press: {long_press}, {state:?}"
+        );
     }
 }
 

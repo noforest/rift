@@ -15,6 +15,7 @@ use crate::actor::window_notify;
 use crate::actor::wm_controller::WmEvent;
 use crate::common::collections::HashSet;
 use crate::sys::app::pid_t;
+use crate::sys::event::{MouseState, get_mouse_state};
 use crate::sys::geometry::CGRectExt;
 use crate::sys::screen::SpaceId;
 use crate::sys::window_server::{self, WindowServerId};
@@ -152,8 +153,14 @@ pub(super) struct FocusState {
     superseded: VecDeque<(WindowId, Instant)>,
     /// The floats, bottom to top, as they will be once the latest explicit focus lands.
     pub(super) restack: Vec<WindowId>,
-    /// New tiles and when Rift got them. macOS puts them over the floats, until those are raised.
+    /// New tiles, and those clicked or focused by a command, and when. macOS or their app puts
+    /// them over the floats, until those are raised.
     pub(super) tiles_opened: Vec<(WindowId, Instant)>,
+    /// The last input, until floats are raised over the tile it focused: once, or an app that
+    /// raises itself could loop.
+    outside_input: Option<Instant>,
+    /// Whether the left button was released since the last press, which macOS can tell late.
+    pub(super) released: bool,
     pub(super) self_raise_watch: Option<SelfRaiseWatch>,
     /// The window whose covers are coming back. Until then hover would see it uncovered.
     pub(super) recovering: Option<(WindowId, Instant)>,
@@ -299,6 +306,14 @@ impl Reactor {
                 force_raise = true;
                 in_place |= !self.layout_manager.layout_engine.is_window_floating(window);
             }
+            // Its app can still raise a tile that a command focuses below the floats.
+            if in_place
+                && !plan.pointer
+                && !plan.in_place
+                && !self.layout_manager.layout_engine.is_window_floating(window)
+            {
+                self.focus.tiles_opened.push((window, now));
+            }
             let native_first = space.is_some()
                 && self.workspace_switch_manager.active_workspace_switch == space
                 && self.workspace_switch_manager.pending_workspace_switch_origin.is_some()
@@ -408,6 +423,9 @@ impl Reactor {
 
     pub(super) fn watches_self_raise(&self, window: WindowServerId) -> bool {
         self.focus.self_raise_watch.as_ref().is_some_and(|watch| watch.window == window)
+            || self.windows.tracked_window_id(window).is_some_and(|window| {
+                self.focus.tiles_opened.iter().any(|&(tile, _)| tile == window)
+            })
     }
 
     pub(super) fn learn_self_raise(&mut self, changes: &mut Changes, window: WindowServerId) {
@@ -605,6 +623,17 @@ impl Reactor {
                 .any(|(&id, t)| t.visible && t.space == space && self.is_unmanaged_transient(id))
     }
 
+    /// Have the floats come back above `window` if an input outside Rift just focused it.
+    pub(super) fn note_outside_focus(&mut self, window: WindowId) {
+        let now = Instant::now();
+        if self.focus.outside_input.is_some_and(|at| at.elapsed() < super::REPLACEMENT_HOLD)
+            // A hover replaced by another one can still land.
+            && self.focus.superseded.iter().all(|&(old, until)| old != window || now >= until)
+        {
+            self.focus.tiles_opened.push((window, now));
+        }
+    }
+
     /// Bring the floats back above a new tile, in their order, once macOS has focused it.
     pub(super) fn raise_floats_over_opened_tile(&mut self) {
         let Some(tile) = self.main_window() else { return };
@@ -624,13 +653,18 @@ impl Reactor {
         {
             return;
         }
-        self.focus.tiles_opened.clear();
         let mut order: Vec<_> = self.floats(space).collect();
         order.reverse();
-        self.focus.restack = order.clone();
         // Only raising a float of its own app can take the focus from the tile. Focusing it for
         // nothing would make some apps raise it again.
         let sibling = order.iter().any(|float| float.pid == tile.pid);
+        // That would disturb a click or a text selection: wait for the release.
+        if sibling && !self.focus.released && get_mouse_state() == Some(MouseState::Down) {
+            return;
+        }
+        self.focus.tiles_opened.clear();
+        self.focus.outside_input = None;
+        self.focus.restack = order.clone();
         self.submit_focus(
             FocusPlan {
                 raise_windows: order.chunk_by(|a, b| a.pid == b.pid).map(<[_]>::to_vec).collect(),
@@ -761,6 +795,14 @@ impl Reactor {
         self.focus.superseded.clear();
         self.focus.restack.clear();
         self.focus.tiles_opened.clear();
+        // macOS raises the clicked tile.
+        if let Some(window) = window_server::window_under_cursor()
+            && let Some(window) = self.windows.tracked_window_id(window)
+        {
+            self.focus.tiles_opened.push((window, Instant::now()));
+        }
+        self.focus.outside_input = Some(Instant::now());
+        self.focus.released = false;
         self.focus.missed_hover = false;
         self.main_window_tracker.desktop_since = None;
         self.expect_input_raise();
@@ -769,7 +811,10 @@ impl Reactor {
     /// A raise from here on can come from the input, not from a hover.
     pub(super) fn expect_input_raise(&mut self) {
         self.focus.self_raise_watch = None;
-        self.focus.input_at = Some(Instant::now());
+        let now = Instant::now();
+        self.focus.input_at = Some(now);
+        // Floats that waited for the release still come back after a long press.
+        self.focus.tiles_opened.iter_mut().for_each(|(_, at)| *at = now);
     }
 
     pub(super) fn expire_focus(&mut self, now: Instant) {

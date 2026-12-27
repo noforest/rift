@@ -1486,6 +1486,7 @@ impl Reactor {
         let may_make_ready = matches!(&event, Event::SpaceStateChanged(_));
         let previously_focused_space = self.default_query_space();
         let previously_focused_window = self.main_window();
+        let requested = self.focus.pending().map(|intent| intent.window);
         let claim_suppressed_ffm =
             self.windows.suppresses_focus_follows_mouse(previously_focused_window);
         let mut changes = Changes::default();
@@ -1499,6 +1500,12 @@ impl Reactor {
         }
         changes.refresh_notifications |= transient_count != self.transient_focus.windows.len();
         let focused_window = self.main_window();
+        if let Some(window) = focused_window
+            && focused_window != previously_focused_window
+            && focused_window != requested
+        {
+            self.note_outside_focus(window);
+        }
         // A floating window or a window on another display can take focus
         // without changing either stack's selection.
         if focused_window != previously_focused_window && self.config.settings.ui.stack_line.enabled
@@ -3005,6 +3012,7 @@ impl Reactor {
         changes: &mut Changes,
         button: crate::actor::drag::MouseButton,
     ) {
+        self.focus.released |= button == crate::actor::drag::MouseButton::Left;
         if self.is_mission_control_active()
             || (self.is_in_drag() && !self.drag_manager.actor.owns_button(button))
         {
