@@ -148,10 +148,22 @@ pub struct WorkspaceSwitchManager {
 /// landed so the wallpaper never shows between the two.
 #[derive(Default)]
 pub(super) struct HeldParks {
-    /// Each window to show, with its latest target.
-    pub(super) reveals: Vec<(WindowServerId, CGRect)>,
+    /// Each window to show, with its latest target and since when WindowServer has it there.
+    pub(super) reveals: Vec<(WindowServerId, CGRect, Option<Instant>)>,
     pub(super) parks: Vec<(pid_t, TransactionId, FrameMode, Vec<(WindowId, CGRect)>)>,
     pub(super) deadline: Option<Instant>,
+}
+
+impl HeldParks {
+    /// WindowServer reports a window in place up to 50 ms before its contents are on screen.
+    pub(super) const REVEAL_SETTLE: Duration = Duration::from_millis(50);
+
+    /// When the parks are due if nothing else happens.
+    pub(super) fn due(&self) -> Option<Instant> {
+        let landed = self.reveals.iter().map(|&(_, _, landed)| landed);
+        let landed = landed.collect::<Option<Vec<_>>>().and_then(|all| all.into_iter().max());
+        landed.map(|at| at + Self::REVEAL_SETTLE).into_iter().chain(self.deadline).min()
+    }
 }
 
 impl WorkspaceSwitchManager {

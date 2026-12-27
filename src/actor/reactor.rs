@@ -1123,7 +1123,7 @@ impl Reactor {
             let deadline = {
                 let reactor = reactor.borrow();
                 let parks = reactor.workspace_switch_manager.held_parks.values();
-                let parks = parks.filter_map(|held| held.deadline);
+                let parks = parks.filter_map(|held| held.due());
                 reactor.focus.deadline().into_iter().chain(parks).min()
             };
             if deadline != armed_deadline {

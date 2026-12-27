@@ -850,7 +850,7 @@ impl AnimationManager {
                             reactor.window_tx_store.insert_position(wsid, txid, frame);
                         }
                         if let Some(held) = held.as_mut().filter(|_| switching && !park) {
-                            held.reveals.push((wsid, frame));
+                            held.reveals.push((wsid, frame, None));
                         }
                     }
                 }
@@ -880,29 +880,36 @@ impl AnimationManager {
 }
 
 impl Reactor {
-    /// Sends the held parks once every reveal is over (shown by WindowServer, failed,
-    /// gone or parked again) or the deadline has passed. A park superseded by a later
-    /// write of its window is dropped.
+    /// Sends the held parks once every reveal has stayed in place for `REVEAL_SETTLE` or is
+    /// over (failed, gone or parked again), or the deadline has passed. A park superseded by
+    /// a later write of its window is dropped.
     pub(super) fn release_parks(&mut self, now: Instant) {
         let store = &self.window_tx_store;
         self.workspace_switch_manager.held_parks.retain(|&space, held| {
-            held.reveals.retain_mut(|(id, target)| {
+            held.reveals.retain_mut(|(id, target, landed)| {
                 let Some(write) = store.get(id) else {
                     return false;
                 };
                 if let Some(latest) = write.target() {
                     *target = latest;
+                    *landed = None;
                     return !held.parks.iter().any(|(_, txid, ..)| *txid == write.txid);
                 }
                 // Apps answer before WindowServer applies the move. They also clamp sizes, so
                 // compare centers, except off the screen, where the position is clamped too.
                 let center = target.mid();
                 let screen = self.space_state.screen_by_space(space);
-                !write.needs_full_retry()
-                    && screen.is_some_and(|screen| screen.frame.contains(center))
-                    && window_server::get_window_frame(*id).is_some_and(|frame| {
-                        !frame.contains(center) && !target.contains(frame.mid())
-                    })
+                if write.needs_full_retry()
+                    || !screen.is_some_and(|screen| screen.frame.contains(center))
+                {
+                    return false;
+                }
+                let Some(frame) = window_server::get_window_frame(*id) else {
+                    return false;
+                };
+                let in_place = frame.contains(center) || target.contains(frame.mid());
+                *landed = in_place.then(|| landed.unwrap_or(now));
+                true
             });
             held.parks.retain_mut(|(_, txid, _, frames)| {
                 frames.retain(|(wid, _)| {
@@ -911,7 +918,7 @@ impl Reactor {
                 });
                 !frames.is_empty()
             });
-            if !held.parks.is_empty() && !held.reveals.is_empty() && Some(now) < held.deadline {
+            if !held.parks.is_empty() && !held.reveals.is_empty() && Some(now) < held.due() {
                 return true;
             }
             for (pid, txid, mode, frames) in held.parks.drain(..) {
