@@ -658,8 +658,15 @@ impl LayoutEngine {
         };
         self.forget_native_layout_for_workspace(workspace_id);
 
+        let mut floating_places = HashMap::default();
         if current_mode == LayoutMode::Floating || mode == LayoutMode::Floating {
             for &wid in &window_order {
+                if self.floating.is_floating(wid)
+                    && self.floating.fullscreen_kind(wid).is_none()
+                    && let Some(frame) = self.floating_positions.get(workspace_id, wid)
+                {
+                    floating_places.insert(wid, frame);
+                }
                 self.floating_positions.remove_window(wid);
                 if mode == LayoutMode::Floating {
                     self.floating.set_aside(wid);
@@ -691,6 +698,11 @@ impl LayoutEngine {
 
         for wid in window_order {
             workspace.layout_system.update(WindowChange::Add(new_layout, wid, None));
+            if let LayoutSystemKind::Floating(system) = &mut workspace.layout_system
+                && let Some(&frame) = floating_places.get(&wid)
+            {
+                system.store_frame(wid, frame);
+            }
             if window_store.is_temporarily_unavailable(wid) {
                 workspace.layout_system.set_window_participation(wid, false);
             }
@@ -3068,11 +3080,16 @@ impl LayoutEngine {
                 if let LayoutSystemKind::Floating(system) =
                     &mut self.workspaces[active_workspace_id].layout_system
                 {
-                    system.initialize_frames(layout, screen, constraints, &|wid| {
+                    let live = |wid| {
                         get_window_frame(wid).filter(|frame| {
                             !HiddenWindowPlacement::is_hidden(parking, *frame, all_screens)
                         })
-                    });
+                    };
+                    let remembered = |wid| {
+                        let frame = window_store.remembered_floating_frame(wid, screen)?;
+                        Some((frame, window_store.remembers_own_frame(wid)))
+                    };
+                    system.initialize_frames(layout, screen, constraints, &live, &remembered);
                 }
                 let system = &self.workspaces[active_workspace_id].layout_system;
                 let frames = groups.and_then(|groups| {
@@ -3562,6 +3579,17 @@ impl LayoutEngine {
                 };
                 let space = self.workspaces[workspace_id].space;
 
+                let workspace = &self.workspaces[workspace_id];
+                if *mode != LayoutMode::Floating
+                    && let LayoutSystemKind::Floating(system) = &workspace.layout_system
+                    && let Some(layout) = workspace.active_layout()
+                {
+                    for (wid, frame) in system.own_frames(layout) {
+                        if !self.floating.floats_outside_layout(wid) {
+                            window_store.keep_floating_frame(wid, frame);
+                        }
+                    }
+                }
                 if !self.switch_workspace_layout_mode(window_store, space, workspace_id, *mode) {
                     return EventResponse::default();
                 }

@@ -8,10 +8,11 @@ use super::{
     WindowLayoutConstraints, WindowQuery,
 };
 use crate::actor::app::{WindowId, pid_t};
-use crate::common::collections::HashMap;
+use crate::common::collections::{HashMap, HashSet};
 use crate::common::config::WindowInsertionPoint;
 use crate::layout_engine::{Direction, LayoutId, LayoutKind};
 use crate::model::tree::{NodeId, Placement};
+use crate::sys::geometry::IsWithin;
 
 /// Geometry is shared by all arrangements of a floating window.
 #[serde_with::serde_as]
@@ -324,16 +325,43 @@ impl FloatingLayoutSystem {
         screen: CGRect,
         constraints: &HashMap<WindowId, WindowLayoutConstraints>,
         get_frame: &impl Fn(WindowId) -> Option<CGRect>,
+        // The frame to go back to, and whether it is the window's own or the one of its app.
+        remembered: &impl Fn(WindowId) -> Option<(CGRect, bool)>,
     ) {
-        let count = if self.spread_on_initialization {
-            self.groups.windows_with_nodes(layout).count()
-        } else {
-            0
-        };
-        for (index, (_, wid)) in self.groups.windows_with_nodes(layout).enumerate() {
-            if self.frame(wid).is_some() {
-                continue;
+        let mut unplaced: Vec<_> = self
+            .groups
+            .windows_with_nodes(layout)
+            .map(|(_, wid)| wid)
+            .filter(|&wid| self.frame(wid).is_none())
+            .collect();
+        if self.spread_on_initialization {
+            let mut served = HashSet::default();
+            // An app's frame goes to one window, once those with their own frame are placed.
+            for own in [true, false] {
+                unplaced.retain(|&wid| {
+                    let Some((frame, _)) = remembered(wid).filter(|found| found.1 == own) else {
+                        return true;
+                    };
+                    let taken = !own
+                        && (served.contains(&wid.pid)
+                            || self.geometry.iter().any(|(other, geometry)| {
+                                other.pid == wid.pid
+                                    && geometry.frame.is_some_and(|other| {
+                                        other.origin.is_within(1.0, frame.origin)
+                                    })
+                            }));
+                    if !taken {
+                        self.geometry.entry(wid).or_default().frame = Some(frame);
+                        if !own {
+                            served.insert(wid.pid);
+                        }
+                    }
+                    taken
+                });
             }
+        }
+        let count = unplaced.len();
+        for (index, wid) in unplaced.into_iter().enumerate() {
             let frame = self.initial_frame(
                 screen,
                 constraints.get(&wid).copied().unwrap_or_default(),
@@ -347,6 +375,23 @@ impl FloatingLayoutSystem {
     }
 
     pub fn frame(&self, wid: WindowId) -> Option<CGRect> { self.geometry.get(&wid)?.frame }
+
+    /// The place of each window alone: a hidden stack member keeps the one it had before the
+    /// stack, and a fullscreen window has none.
+    pub(crate) fn own_frames(&self, layout: LayoutId) -> Vec<(WindowId, CGRect)> {
+        let map = self.groups.map();
+        self.groups
+            .windows_with_nodes(layout)
+            .filter(|(node, _)| {
+                !node.ancestors(map).any(|node| map.is_effectively_fullscreen(node))
+            })
+            .filter_map(|(node, wid)| {
+                let geometry = self.geometry.get(&wid)?;
+                let restore = geometry.restore.filter(|_| !self.groups.node_is_visible(node));
+                Some((wid, restore.or(geometry.frame)?))
+            })
+            .collect()
+    }
 
     fn restore_frame(&mut self, window: WindowId) {
         if let Some(geometry) = self.geometry.get_mut(&window)
@@ -767,6 +812,20 @@ mod tests {
         );
         assert_eq!(system.frame(w(1)), Some(rect(100., 80.)));
         assert_eq!(system.frame(w(3)), Some(rect(520., 40.)));
+    }
+
+    #[test]
+    fn a_stack_hides_no_place_and_fullscreen_is_not_one() {
+        let (mut system, layout) = fixture();
+        system.join_selection_with_direction(layout, Direction::Right);
+        stack(&mut system, layout);
+        let moved = rect(100., 80.);
+        system.store_frame(w(1), moved);
+        system.focus(layout, Focus::Select(w(3))).handled;
+        system.edit(layout, LayoutEdit::Fullscreen { within_gaps: false }).into_windows();
+        let mut frames = system.own_frames(layout);
+        frames.sort_by_key(|&(window, _)| window);
+        assert_eq!(frames, [(w(1), moved), (w(2), rect(270., 40.)), (w(4), rect(770., 40.))]);
     }
 
     #[test]

@@ -127,3 +127,97 @@ fn a_floating_workspace_comes_back_as_it_was_left() {
     }
     window_server::set_space_window_list_for_connection_override(None);
 }
+
+const APP: &str = "com.test.spread";
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+    CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+}
+
+/// Two tiles of one app, then a window that a rule floats, in a workspace of 1000 by 800.
+fn tiles_and_a_float() -> (Apps, Reactor, [WindowId; 3]) {
+    let mut reactor = test_reactor_with_workspace_settings(&VirtualWorkspaceSettings {
+        app_rules: vec![AppWorkspaceRule {
+            title_substring: Some("Float".into()),
+            floating: Some(true),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut apps = Apps::new();
+    let screen = rect(0., 0., 1000., 800.);
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(SpaceId::new(1))]));
+    let info = |title| make_window_info(rect(120., 90., 900., 750.), None, title, Some(APP));
+    let mut float = info("Float");
+    float.bundle_id = Some("com.test.float".into());
+    reactor.handle_events(apps.make_app(1, vec![info("Tile"), info("Tile")]));
+    reactor.handle_events(apps.make_app(2, vec![float]));
+    apps.simulate_until_quiet(&mut reactor);
+    set_layout(&mut apps, &mut reactor, LayoutMode::MasterStack);
+    (apps, reactor, [WindowId::new(1, 1), WindowId::new(1, 2), WindowId::new(2, 1)])
+}
+
+fn set_layout(apps: &mut Apps, reactor: &mut Reactor, mode: LayoutMode) {
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout { workspace: None, mode });
+    apps.simulate_until_quiet(reactor);
+}
+
+#[test]
+fn windows_come_back_where_the_floating_layout_left_them() {
+    let (mut apps, mut reactor, [moved, other, float]) = tiles_and_a_float();
+    let floating = apps.windows[&float].frame;
+    set_layout(&mut apps, &mut reactor, LayoutMode::Floating);
+    assert_eq!(apps.windows[&float].frame, floating, "larger than a new window may be");
+
+    let left = rect(10., 20., 950., 700.);
+    apps.windows.get_mut(&moved).unwrap().frame = left;
+    let up = Some(MouseState::Up);
+    reactor.handle_event(Event::WindowFrameChanged(moved, left, None, Requested(false), up));
+    apps.simulate_until_quiet(&mut reactor);
+    let place = apps.windows[&other].frame;
+
+    for _ in 0..2 {
+        set_layout(&mut apps, &mut reactor, LayoutMode::MasterStack);
+        assert_eq!(apps.windows[&float].frame, floating);
+        assert_ne!(apps.windows[&moved].frame, left);
+        assert_ne!(apps.windows[&other].frame, place);
+        set_layout(&mut apps, &mut reactor, LayoutMode::Floating);
+        for (window, frame) in [(moved, left), (other, place), (float, floating)] {
+            assert_eq!(apps.windows[&window].frame, frame);
+        }
+    }
+    // They go there at once, through no other place.
+    set_layout(&mut apps, &mut reactor, LayoutMode::MasterStack);
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: LayoutMode::Floating,
+    });
+    let mut writes = frame_writes(&mut apps);
+    writes.sort_by_key(|&(window, _)| window);
+    assert_eq!(writes, [(moved, left), (other, place)]);
+    // Only what the user chose is saved for the app.
+    assert_eq!(reactor.windows.app_frames.get(APP), Some(left));
+}
+
+#[test]
+fn one_window_takes_the_frame_of_its_app_and_the_others_cascade() {
+    let (mut apps, mut reactor, [first, second, _]) = tiles_and_a_float();
+    let left = rect(10., 20., 950., 700.);
+    reactor.windows.app_frames.record(APP, left);
+    set_layout(&mut apps, &mut reactor, LayoutMode::Floating);
+    let frames = [first, second].map(|window| apps.windows[&window].frame);
+    assert_eq!(frames.iter().filter(|&&frame| frame == left).count(), 1, "{frames:?}");
+    let centered = |frame: &&CGRect| frame.mid() == CGPoint::new(500., 400.);
+    assert_eq!(frames.iter().filter(centered).count(), 1, "{frames:?}");
+}
+
+#[test]
+fn windows_without_a_known_frame_cascade() {
+    let (mut apps, mut reactor, [first, second, float]) = tiles_and_a_float();
+    reactor.handle_event(Event::WindowDestroyed(float));
+    apps.windows.remove(&float);
+    set_layout(&mut apps, &mut reactor, LayoutMode::Floating);
+    let mut frames = [first, second].map(|window| apps.windows[&window].frame);
+    frames.sort_by(|a, b| a.origin.x.total_cmp(&b.origin.x));
+    assert_eq!(frames, [rect(182., 102., 600., 560.), rect(318., 138., 400., 560.)]);
+}

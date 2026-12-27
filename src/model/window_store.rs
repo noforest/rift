@@ -62,7 +62,8 @@ pub struct WindowRecord {
     claim: Option<WindowClaim>,
     /// When Rift first saw it. Windows found together, as at launch, share it.
     opened_at: Option<Instant>,
-    /// The last frame its user or its app gave it while floating.
+    /// The last frame its user or its app gave it while floating, or the one it had when its
+    /// workspace left the floating layout.
     floating_frame: Option<objc2_core_foundation::CGRect>,
 }
 
@@ -899,6 +900,11 @@ impl WindowStore {
         if let Some(app) = state.and_then(|state| state.info.bundle_id.as_deref()) {
             self.app_frames.record(app, frame);
         }
+    }
+
+    /// Whether `remembered_floating_frame` is the window's own, not the one of its app.
+    pub(crate) fn remembers_own_frame(&self, window: WindowId) -> bool {
+        self.windows.get(&window).is_some_and(|record| record.floating_frame.is_some())
     }
 
     /// The frame last given to this floating window, else to one of its app, inside `screen`.
