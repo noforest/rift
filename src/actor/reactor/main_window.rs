@@ -25,6 +25,7 @@ struct AppState {
     is_frontmost: bool,
     frontmost_is_quiet: Quiet,
     main_window: Option<WindowId>,
+    previous_main_window: Option<WindowId>,
 }
 
 impl MainWindowTracker {
@@ -38,6 +39,7 @@ impl MainWindowTracker {
                     is_frontmost,
                     frontmost_is_quiet: Quiet::No,
                     main_window,
+                    previous_main_window: None,
                 });
                 (pid, Quiet::No)
             }
@@ -81,7 +83,9 @@ impl MainWindowTracker {
             }
             &Event::ApplicationMainWindowChanged(pid, wid, quiet) => {
                 let app = self.apps.get_mut(&pid)?;
-                app.main_window = wid;
+                if app.main_window != wid {
+                    app.previous_main_window = std::mem::replace(&mut app.main_window, wid);
+                }
                 (pid, quiet)
             }
             &Event::WindowServerFocusChanged(wid, space, at) => {
@@ -232,6 +236,10 @@ impl MainWindowTracker {
     pub fn app_main_window(&self, pid: pid_t) -> Option<WindowId> {
         self.apps.get(&pid)?.main_window
     }
+
+    pub fn app_previous_main_window(&self, pid: pid_t) -> Option<WindowId> {
+        self.apps.get(&pid)?.previous_main_window
+    }
 }
 
 #[cfg(test)]
@@ -255,6 +263,7 @@ mod tests {
             is_frontmost: true,
             frontmost_is_quiet: Quiet::No,
             main_window: Some(ax_window),
+            previous_main_window: None,
         });
 
         assert_eq!(tracker.main_window(), Some(ax_window));
@@ -298,6 +307,7 @@ mod tests {
             is_frontmost: true,
             frontmost_is_quiet: Quiet::No,
             main_window: Some(behind),
+            previous_main_window: None,
         });
         let sample = Event::WindowServerFocusChanged(front, SpaceId::new(1), None);
         let _ = tracker.handle_event(&sample);

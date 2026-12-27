@@ -293,6 +293,13 @@ impl AXUIElement {
         Ok(AXUIElement::new(element))
     }
 
+    /// The window with the keyboard, which can be a dialog in front of the main window.
+    pub fn focused_window(&self) -> Result<AXUIElement> {
+        let value = self.copy_required_attribute("AXFocusedWindow")?;
+        let element = self.downcast::<RawAXUIElement>(value)?;
+        Ok(AXUIElement::new(element))
+    }
+
     /// Whether this element is the "main" window (AXMain).
     ///
     /// This is primarily used by developer tooling and may not be supported by all elements.

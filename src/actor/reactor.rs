@@ -5456,6 +5456,12 @@ impl Reactor {
         self.main_window_tracker
             .app_main_window(pid)
             .filter(|wid| self.windows.is_admitted(*wid))
+            // A panel Rift does not manage can have the keyboard.
+            .or_else(|| {
+                self.main_window_tracker
+                    .app_previous_main_window(pid)
+                    .filter(|wid| self.windows.is_admitted(*wid))
+            })
             .or_else(|| self.sole_admitted_window(pid))
     }
 

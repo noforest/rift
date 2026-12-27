@@ -42,6 +42,7 @@ const kAXApplicationDeactivatedNotification: &str = "AXApplicationDeactivated";
 const kAXApplicationHiddenNotification: &str = "AXApplicationHidden";
 const kAXApplicationShownNotification: &str = "AXApplicationShown";
 const kAXMainWindowChangedNotification: &str = "AXMainWindowChanged";
+const kAXFocusedWindowChangedNotification: &str = "AXFocusedWindowChanged";
 const kAXWindowCreatedNotification: &str = "AXWindowCreated";
 const kAXMenuOpenedNotification: &str = "AXMenuOpened";
 const kAXMenuClosedNotification: &str = "AXMenuClosed";
@@ -68,6 +69,7 @@ enum AxNotificationKind {
     WindowMiniaturized,
     WindowDeminiaturized,
     TitleChanged,
+    FocusedWindowChanged,
 }
 
 const APP_NOTIFICATIONS: &[(AxNotificationKind, &str)] = &[
@@ -90,6 +92,10 @@ const APP_NOTIFICATIONS: &[(AxNotificationKind, &str)] = &[
     (
         AxNotificationKind::MainWindowChanged,
         kAXMainWindowChangedNotification,
+    ),
+    (
+        AxNotificationKind::FocusedWindowChanged,
+        kAXFocusedWindowChangedNotification,
     ),
     (AxNotificationKind::WindowCreated, kAXWindowCreatedNotification),
     (AxNotificationKind::MenuOpened, kAXMenuOpenedNotification),
@@ -245,6 +251,7 @@ impl AxNotificationKind {
             12 => Self::WindowMiniaturized,
             13 => Self::WindowDeminiaturized,
             14 => Self::TitleChanged,
+            15 => Self::FocusedWindowChanged,
             _ => return None,
         })
     }
@@ -265,6 +272,7 @@ impl AxNotificationKind {
             Self::WindowMiniaturized => kAXWindowMiniaturizedNotification,
             Self::WindowDeminiaturized => kAXWindowDeminiaturizedNotification,
             Self::TitleChanged => kAXTitleChangedNotification,
+            Self::FocusedWindowChanged => kAXFocusedWindowChangedNotification,
         }
     }
 }
@@ -1747,7 +1755,7 @@ impl State {
             }
         }
 
-        self.main_window = self.app.main_window().ok().and_then(|w| self.id(&w).ok());
+        self.main_window = self.active_window().ok().and_then(|w| self.id(&w).ok());
         self.is_frontmost = self.app.frontmost().unwrap_or(false);
 
         self.events_tx.send(Event::ApplicationLaunched {
@@ -2082,7 +2090,7 @@ impl State {
             AxNotificationKind::ApplicationShown => self.on_application_shown(),
             AxNotificationKind::ApplicationActivated
             | AxNotificationKind::ApplicationDeactivated => _ = self.on_ax_activation_changed(),
-            AxNotificationKind::MainWindowChanged => {
+            AxNotificationKind::MainWindowChanged | AxNotificationKind::FocusedWindowChanged => {
                 // `AXWindows` is filtered to the current macOS space, so using it as
                 // a membership list here will incorrectly "destroy" windows that
                 // merely live on another space. This fallback therefore only prunes
@@ -2396,12 +2404,22 @@ impl State {
         }
     }
 
+    /// The known window with the keyboard, else the main window. Some dialogs, as those of Qt,
+    /// take the keyboard but never become the main window.
+    fn active_window(&self) -> Result<AXUIElement, AxError> {
+        self.app
+            .focused_window()
+            .ok()
+            .filter(|elem| self.id(elem).is_ok())
+            .map_or_else(|| self.app.main_window(), Ok)
+    }
+
     fn on_main_window_changed(
         &mut self,
         quiet_if: Option<WindowId>,
         allow_register: bool,
     ) -> Option<WindowId> {
-        let elem = match trace("main_window", &self.app, || self.app.main_window()) {
+        let elem = match trace("main_window", &self.app, || self.active_window()) {
             Ok(elem) => elem,
             Err(e) => {
                 if self.windows.is_empty() {

@@ -8295,6 +8295,23 @@ fn a_window_focused_in_place_stays_main_when_its_app_confirms_it() {
 }
 
 #[test]
+fn a_window_with_the_keyboard_counts_once_rift_manages_it() {
+    let (behind, front) = (WindowId::new(1, 1), WindowId::new(1, 2));
+    let (_apps, mut reactor, _space) = overlapping_siblings(false);
+    reactor.handle_event(Event::ApplicationMainWindowChanged(1, Some(behind), Quiet::No));
+    assert_eq!(reactor.activation_window(1), Some(behind));
+
+    // A panel, a window still in the Dock, or a dialog without its title yet.
+    reactor.windows.window_mut(front).unwrap().is_manageable = false;
+    assert!(!reactor.windows.is_admitted(front));
+    reactor.handle_event(Event::ApplicationMainWindowChanged(1, Some(front), Quiet::No));
+    assert_eq!(reactor.activation_window(1), Some(behind));
+
+    reactor.windows.window_mut(front).unwrap().is_manageable = true;
+    assert_eq!(reactor.activation_window(1), Some(front));
+}
+
+#[test]
 fn explicit_actions_raise_a_float_that_a_hover_already_focused() {
     let (behind, front) = (WindowId::new(1, 1), WindowId::new(1, 2));
     let actions: [(&str, fn(&mut Reactor, WindowId)); 3] = [
