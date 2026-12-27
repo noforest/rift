@@ -31,6 +31,8 @@ pub struct Workspace {
     pub window_count: usize,
     pub windows: Vec<CGRect>,
     pub has_fullscreen: bool,
+    /// The focused window is one of this workspace's and floats outside the floating layout.
+    pub focused_floats: bool,
 }
 
 /// Menu-bar-only projection; workspace indices remain local to each space.
@@ -57,11 +59,12 @@ impl Update {
             .unwrap_or_default()
     }
 
-    /// Whether both show the same active workspace on each display and the same context display.
+    /// Whether both show the same active workspace on each display, the same context display
+    /// and the same floating mark, none of which should wait for the debounce.
     fn same_active_workspaces(&self, other: &Self) -> bool {
-        fn active(display: &DisplayWorkspaces) -> Option<&str> {
+        fn active(display: &DisplayWorkspaces) -> Option<(&str, bool)> {
             let active = display.workspaces.iter().find(|workspace| workspace.is_active);
-            active.map(|workspace| workspace.id.as_str())
+            active.map(|workspace| (workspace.id.as_str(), workspace.focused_floats))
         }
         self.displays.len() == other.displays.len()
             && self.displays.iter().zip(&other.displays).all(|(a, b)| {
@@ -432,6 +435,7 @@ pub(crate) fn sig(update: &Update) -> u64 {
             workspace.is_urgent.hash(&mut hash);
             workspace.window_count.hash(&mut hash);
             workspace.has_fullscreen.hash(&mut hash);
+            workspace.focused_floats.hash(&mut hash);
             workspace.windows.len().hash(&mut hash);
             for window in &workspace.windows {
                 let frame = *window;
@@ -463,6 +467,7 @@ mod tests {
             window_count: 1,
             windows: Vec::new(),
             has_fullscreen: false,
+            focused_floats: false,
         }
     }
 

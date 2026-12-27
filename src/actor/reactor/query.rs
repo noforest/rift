@@ -324,6 +324,11 @@ impl Reactor {
         menu_tx.send(menu_bar::Event::Update(update));
     }
 
+    pub(super) fn focused_float(&self) -> Option<WindowId> {
+        let engine = &self.layout_manager.layout_engine;
+        engine.focused_window().filter(|&window| engine.is_window_floating(window))
+    }
+
     /// Eligible workspaces with selection indices, optionally only those `owner` owns.
     fn visible_workspace_view<'a>(
         &'a self,
@@ -342,7 +347,7 @@ impl Reactor {
     /// but each display's menu entry lists only its own, or the others would repeat.
     /// Indices stay catalog positions, which is what switching resolves them against.
     fn menu_workspaces(&self, space: SpaceId, visible: &[SpaceId]) -> Vec<menu_bar::Workspace> {
-        use crate::common::config::{MenuBarDisplayMode, WorkspaceDisplayStyle};
+        use crate::common::config::{LayoutMode, MenuBarDisplayMode, WorkspaceDisplayStyle};
         let settings = &self.config.settings.ui.menu_bar;
         let show_layout =
             settings.enabled && settings.display_style == WorkspaceDisplayStyle::Layout;
@@ -351,6 +356,7 @@ impl Reactor {
         let show_fullscreen = settings.show_fullscreen_indicator;
         let engine = &self.layout_manager.layout_engine;
         let store = engine.workspaces();
+        let float = self.focused_float().and_then(|wid| self.windows.workspace_for_window(wid));
         self.visible_workspace_view(space, Some(space), visible)
             .map(|(index, id)| {
                 let workspace = &store[id];
@@ -403,6 +409,9 @@ impl Reactor {
                     window_count,
                     windows: frames,
                     has_fullscreen,
+                    focused_floats: is_active
+                        && float == Some(id)
+                        && workspace.layout_mode() != LayoutMode::Floating,
                     layout_mode: workspace.layout_mode().to_string(),
                 }
             })

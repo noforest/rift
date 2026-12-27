@@ -13396,6 +13396,45 @@ fn menu_bar_ignores_fullscreen_toggle_on_empty_workspace() {
 }
 
 #[test]
+fn menu_bar_follows_focus_between_tiled_and_floating_windows() {
+    let (mut apps, mut reactor) = test_context();
+    let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
+    let space = SpaceId::new(1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+    let (tile, float) = (WindowId::new(1, 1), WindowId::new(1, 2));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, float));
+    let (tx, mut rx) = crate::actor::channel();
+    reactor.menu_tx = Some(tx);
+    // Only what the reactor publishes on its own: nothing here asks for a menu update.
+    let mut published = move || {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|(_, event)| match event {
+                menu_bar::Event::Update(update) => {
+                    Some(update.displays[0].workspaces[0].focused_floats)
+                }
+                _ => None,
+            })
+            .last()
+    };
+
+    reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
+    assert_eq!(published(), Some(true));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, tile));
+    assert_eq!(published(), Some(false));
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, tile));
+    assert_eq!(published(), None);
+    reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, float));
+    assert_eq!(published(), Some(true));
+
+    // The floating layout's symbol already says it.
+    reactor.handle_test_layout_command(LayoutCommand::SetWorkspaceLayout {
+        workspace: None,
+        mode: crate::common::config::LayoutMode::Floating,
+    });
+    assert_eq!(published(), Some(false));
+}
+
+#[test]
 fn menu_bar_reports_floating_fullscreen() {
     let (mut reactor, _wid, _space, _screen, _frame) = reactor_with_floating_window();
     let (tx, mut rx) = crate::actor::channel();

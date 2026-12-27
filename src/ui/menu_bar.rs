@@ -111,7 +111,7 @@ pub struct MenuIcon {
     mtm: MainThreadMarker,
     prev_width: f64,
     render_key: Option<MenuIconRenderKey>,
-    rendered_layout_symbol: Option<LayoutSymbol>,
+    rendered_layout_symbol: Option<(LayoutSymbol, bool)>,
     rendered_binding_mode: String,
     text_indicator: Option<TextIndicator>,
 }
@@ -696,13 +696,14 @@ enum LayoutSymbol {
 fn layout_symbol(
     displays: &[DisplayWorkspaces],
     settings: &MenuBarSettings,
-) -> Option<LayoutSymbol> {
+) -> Option<(LayoutSymbol, bool)> {
     let workspace = active_status_workspace(displays).filter(|_| settings.show_layout_symbol)?;
-    Some(match workspace.layout_mode.as_str() {
+    let symbol = match workspace.layout_mode.as_str() {
         "stack" => LayoutSymbol::Stack(workspace.window_count),
         "floating" => LayoutSymbol::Floating,
         _ => LayoutSymbol::Tiled,
-    })
+    };
+    Some((symbol, workspace.focused_floats))
 }
 
 fn status_title<'a>(
@@ -748,6 +749,8 @@ struct MenuIconLayout {
     separators: Vec<f64>,
     separator_line: Option<CachedTextLine>,
     binding_mode: Option<(f64, CachedTextLine)>,
+    /// Stroke path of the hollow square saying the focused window floats.
+    float_mark: Option<CGRect>,
 }
 
 struct WorkspaceRenderData {
@@ -1621,6 +1624,7 @@ mod layout_library_tests {
             window_count: 0,
             windows: Vec::new(),
             has_fullscreen: false,
+            focused_floats: false,
         }
     }
 
@@ -1775,6 +1779,21 @@ mod layout_library_tests {
             assert_eq!(cell.bg_rect.max().x, layout.size.width);
             // Two digits widen the cell.
             assert_eq!(cell.bg_rect.size.width > 20.0, mode == "stack");
+            assert!(layout.float_mark.is_none());
+
+            // The floating mark fits between the numbers and the symbol without moving either.
+            let (bar, symbol_cell) = (layout.size, cell.bg_rect);
+            displays[0].workspaces[0].focused_floats = true;
+            let mut marked = build_layout(&render_inputs(&displays, &settings), &attrs);
+            add_layout_symbol(&mut marked, layout_symbol(&displays, &settings));
+            displays[0].workspaces[0].focused_floats = false;
+            assert_eq!(marked.size, bar);
+            assert_eq!(marked.workspaces.last().unwrap().bg_rect, symbol_cell);
+            let mark = marked.float_mark.unwrap();
+            let half = BORDER_WIDTH / 2.0;
+            assert!(mark.origin.x - half > labels);
+            assert!(mark.max().x + half < symbol_cell.origin.x);
+            assert_eq!(mark.max().y + half, bar.height);
         }
     }
 
@@ -2210,6 +2229,7 @@ impl MenuBarPreview {
             window_count: windows.len(),
             windows,
             has_fullscreen: name == "Reading",
+            focused_floats: false,
         })
         .collect();
         // The containing native material owns the backdrop. Clear only the
@@ -2238,6 +2258,7 @@ impl MenuBarPreview {
                         window_count: 1,
                         windows: vec![frame(0.0, 0.0, 1200.0, 800.0)],
                         has_fullscreen: false,
+                        focused_floats: false,
                     }],
                 },
             ],
@@ -2434,13 +2455,16 @@ fn build_layout(
         separators,
         separator_line,
         binding_mode: None,
+        float_mark: None,
         size: CGSize::new(width, height),
     }
 }
 
 /// Append a cell picturing the active layout, drawn like an inactive label.
-fn add_layout_symbol(layout: &mut MenuIconLayout, symbol: Option<LayoutSymbol>) {
-    let Some(symbol) = symbol else { return };
+fn add_layout_symbol(layout: &mut MenuIconLayout, symbol: Option<(LayoutSymbol, bool)>) {
+    let Some((symbol, focused_floats)) = symbol else {
+        return;
+    };
     let count = match symbol {
         LayoutSymbol::Stack(count) if count > 0 => count.to_string(),
         // Only cells with a label line are drawn as labels.
@@ -2452,7 +2476,14 @@ fn add_layout_symbol(layout: &mut MenuIconLayout, symbol: Option<LayoutSymbol>) 
     };
     // Digits have no descender: center them on their own height.
     (line.ascent, line.descent) = (font.capHeight(), 0.0);
-    let x = layout.size.width + 7.0;
+    // The gap always holds the mark (5 pt, 1.5 pt margins), so focus changes never move the bar.
+    if focused_floats {
+        layout.float_mark = Some(CGRect::new(
+            CGPoint::new(layout.size.width + 2.0, layout.size.height - 4.5),
+            CGSize::new(4.0, 4.0),
+        ));
+    }
+    let x = layout.size.width + 8.0;
     let size = CGSize::new(label_cell_width(line.width + 6.0).max(20.0), layout.size.height);
     layout.size.width = x + size.width;
     let (w, h) = (size.width - 4.5, size.height - 4.5);
@@ -2690,6 +2721,13 @@ fn draw_menu_icon(cg: &CGContext, bounds: CGRect, layout: &MenuIconLayout, clear
         if is_label {
             CGContext::end_transparency_layer(Some(cg));
         }
+    }
+
+    if let Some(mut mark) = layout.float_mark {
+        mark.origin.y += y_offset;
+        foreground.setStroke();
+        CGContext::set_line_width(Some(cg), BORDER_WIDTH);
+        CGContext::stroke_rect(Some(cg), mark);
     }
 
     if let Some((x, line)) = &layout.binding_mode {

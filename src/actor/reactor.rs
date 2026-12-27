@@ -431,6 +431,7 @@ pub struct Reactor {
     menu_state: MenuState,
     menu_tx: Option<menu_bar::Sender>,
     last_menu_projection_signature: Option<u64>,
+    menu_focused_float: Option<WindowId>,
     mission_control_state: MissionControlState,
     window_inventory_manager: managers::WindowInventoryManager,
     stale_cleanup_state: StaleCleanupState,
@@ -558,6 +559,7 @@ impl Reactor {
             menu_state: MenuState::Closed,
             menu_tx: None,
             last_menu_projection_signature: None,
+            menu_focused_float: None,
             mission_control_state: MissionControlState::Inactive,
             window_inventory_manager: managers::WindowInventoryManager {
                 next_request_id: 0,
@@ -3227,6 +3229,9 @@ impl Reactor {
                 self.refresh_stack_tabs(space);
             }
         }
+        // A focus change alone arranges nothing, but it can move the floating mark.
+        let float = self.focused_float();
+        changes.refresh_menu |= std::mem::replace(&mut self.menu_focused_float, float) != float;
         if arrange || changes.refresh_menu {
             self.maybe_send_menu_update();
         }
