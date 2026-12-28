@@ -6,7 +6,7 @@ use objc2_core_graphics::{
 };
 use test_log::test;
 
-use super::super::cover::{Done, Job, Look, Still, is_whole_display, next_job, to_capture};
+use super::super::cover::{ACTIVE, Done, Job, Look, Still, is_whole_display, next_job, to_capture};
 use super::super::managers::HeldParks;
 use super::held_parks::{PARKED, SCREEN, app, one_window_per_workspace};
 use super::*;
@@ -312,7 +312,7 @@ fn a_cover_stays_until_the_new_window_has_the_keyboard() {
     let confirmed = Instant::now() + HeldParks::REDRAW * 2;
     reactor.release_parks(confirmed);
     assert!(is_up(&reactor), "its app still has to draw it active");
-    reactor.release_parks(confirmed + HeldParks::LANDING);
+    reactor.release_parks(confirmed + ACTIVE);
     assert!(!is_up(&reactor));
 }
 
@@ -521,4 +521,32 @@ fn a_live_image_lacks_only_the_windows_being_opened() {
     assert_eq!(live.to_capture(&windows), Some(vec![2, 3]));
     let hidden = OnScreen { protected: true, ..window(4, 1, 0) };
     assert_eq!(live.to_capture(&[hidden]), None);
+}
+
+#[test]
+fn an_app_that_opens_something_in_the_background_marks_its_workspace() {
+    let mark = || {
+        let app_id = "com.testapp1234".into();
+        let command = crate::model::reactor::ReactorCommand::MarkUrgent { app_id };
+        Event::Command(crate::model::reactor::Command::Reactor(command))
+    };
+    for (workspace, first) in [(1, false), (1, true), (0, false), (0, true)] {
+        let (mut apps, mut reactor, _jobs) = opening(workspace);
+        let window = WindowId::new(1234, 1);
+        let mut open = |reactor: &mut Reactor| {
+            let mut info = make_window(1);
+            info.sys_id = Some(new_window());
+            reactor.handle_event(Event::WindowCreated(window, info, None, None));
+            apps.simulate_until_quiet(reactor);
+        };
+        if first {
+            open(&mut reactor);
+            assert!(reactor.urgent_windows.is_empty());
+        }
+        reactor.handle_event(mark());
+        if !first {
+            open(&mut reactor);
+        }
+        assert_eq!(reactor.urgent_windows.contains(&window), workspace == 1, "{workspace} {first}");
+    }
 }

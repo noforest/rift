@@ -293,6 +293,8 @@ enum SpaceCommands {
 
 #[derive(Subcommand)]
 enum WorkspaceCommands {
+    /// Mark the hidden workspace of an app as urgent, such as after `open -g`
+    MarkUrgent { app_id: String },
     /// Switch to next workspace
     Next { skip_empty: Option<bool> },
     /// Switch to previous workspace
@@ -937,6 +939,9 @@ fn parse_layout_mode(value: &str) -> Result<LayoutMode, String> {
 
 fn map_workspace_command(cmd: WorkspaceCommands) -> Result<CliCommand, String> {
     match cmd {
+        WorkspaceCommands::MarkUrgent { app_id } => Ok(CliCommand::Reactor(
+            reactor::Command::Reactor(reactor::ReactorCommand::MarkUrgent { app_id }),
+        )),
         WorkspaceCommands::Next { skip_empty } => Ok(CliCommand::Reactor(
             reactor::Command::Layout(LayoutCommand::NextWorkspace(skip_empty)),
         )),

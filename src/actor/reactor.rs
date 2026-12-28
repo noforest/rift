@@ -2842,6 +2842,10 @@ impl Reactor {
                 unsafe { window_server::switch_space(direction) };
                 return Ok(());
             }
+            Event::Command(Command::Reactor(ReactorCommand::MarkUrgent { app_id })) => {
+                self.mark_app_urgent(changes, &app_id);
+                return Ok(());
+            }
             Event::Command(Command::Reactor(ReactorCommand::ToggleSpaceActivated)) => {
                 self.toggle_space(changes);
                 return Ok(());
@@ -5813,6 +5817,32 @@ impl Reactor {
         let context = WorkspaceContext { space, visible: &visible };
         rule.and_then(|rule| workspaces.resolve_workspace(context, &rule.workspace?))
             .is_some_and(|target| workspaces.active_workspace(target.space) != Some(target.id))
+    }
+
+    /// As if the app had asked for the keyboard: what it opened in the background may still have
+    /// no window.
+    fn mark_app_urgent(&mut self, changes: &mut Changes, app_id: &str) {
+        let is_app = |info: &AppInfo| info.bundle_id.as_deref() == Some(app_id);
+        let known = self.apps.iter().filter(|(_, app)| is_app(&app.info)).map(|(&pid, _)| pid);
+        let mut pids: Vec<_> = known.collect();
+        if pids.is_empty() {
+            let running = crate::sys::app::running_apps(Some(app_id.to_owned()));
+            pids.extend(running.filter(|(_, info)| is_app(info)).map(|(pid, _)| pid));
+        }
+        for pid in pids {
+            let windows: Vec<_> = self.windows.window_ids_for_pid(pid).into_iter().collect();
+            let placed = |&wid: &WindowId| Some((wid, self.assigned_space_for_window_id(wid)?));
+            let placed: Vec<_> = windows.iter().filter_map(placed).collect();
+            let hidden =
+                |&(wid, space): &(_, _)| self.window_in_non_active_workspace(space, wid);
+            if placed.is_empty() {
+                self.refused_apps.insert(pid, Instant::now());
+            } else if placed.iter().all(hidden) {
+                let main = self.main_window_tracker.app_main_window(pid);
+                let main = main.filter(|main| placed.iter().any(|(wid, _)| wid == main));
+                self.mark_urgent(changes, main.unwrap_or(placed[0].0));
+            }
+        }
     }
 
     fn mark_urgent(&mut self, changes: &mut Changes, window: WindowId) {

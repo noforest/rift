@@ -214,6 +214,9 @@ pub enum ReactorCommand {
     SwitchSpace(Direction),
     #[command(skip)]
     ToggleSpaceActivated,
+    /// Mark the workspace of an app that was asked to open something in the background.
+    #[command(skip)]
+    MarkUrgent { app_id: String },
     /// Cycle through tiled, stacked and floating windows by app name and window ID.
     #[command(group = 1, label = "Cycle workspace windows", order = 56)]
     CycleWorkspaceWindows {

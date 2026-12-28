@@ -41,6 +41,10 @@ const START_LIMIT: Duration = Duration::from_secs(10);
 const READY_AGE: Duration = Duration::from_millis(500);
 /// Between two images of a live cover.
 const LIVE_PAUSE: Duration = Duration::from_millis(15);
+/// How long a switch may wait for its capture to begin.
+const BEGIN_LIMIT: Duration = Duration::from_millis(20);
+/// An app draws its title bar as active up to 120 ms after its window got the keyboard.
+pub(super) const ACTIVE: Duration = Duration::from_millis(150);
 /// A parked window keeps a strip of 1 pt on screen.
 const PARKED_STRIP: f64 = 4.;
 /// A terminal only takes whole cells of its tile.
@@ -111,7 +115,7 @@ pub(super) struct Cover {
 impl Cover {
     pub(super) fn due(&self) -> Instant {
         let over = self.shown.zip(self.gone);
-        let over = over.map(|(shown, gone)| (shown + self.settle).max(gone + HeldParks::LANDING));
+        let over = over.map(|(shown, gone)| (shown + self.settle).max(gone + ACTIVE));
         over.map_or(self.limit, |over| over.min(self.limit))
     }
 
@@ -131,6 +135,8 @@ pub(super) enum Job {
         /// Or why not.
         show: Result<Arc<Still>, &'static str>,
         capture: Result<(), &'static str>,
+        /// Told, or dropped, once the capture begins or if there is none.
+        begun: mpsc::Sender<()>,
         /// Every window that Rift places there, and whether it is on the workspace left.
         placed: HashMap<u32, bool>,
     },
@@ -357,7 +363,9 @@ impl Reactor {
                 replaced.log_end("next switch");
             }
         }
+        let (begun, begins) = mpsc::channel();
         covers.send(Job::Switch {
+            begun,
             id,
             space,
             screen,
@@ -370,6 +378,10 @@ impl Reactor {
                 .map(|(id, (_, on, ..))| (id.as_u32(), on.is_some() && *on == left))
                 .collect(),
         });
+        // The old window loses the keyboard next: its app must not draw it as inactive before.
+        if capture.is_ok() {
+            let _ = begins.recv_timeout(BEGIN_LIMIT);
+        }
         capture.ok()
     }
 
@@ -560,7 +572,17 @@ pub(super) fn run(jobs: mpsc::Receiver<Job>, reactor: actor::Sender<Event>) {
                         panel.hide();
                     }
                 }
-                Some(Job::Switch { id, space, screen, scale, until, show, capture, placed }) => {
+                Some(Job::Switch {
+                    id,
+                    space,
+                    screen,
+                    scale,
+                    until,
+                    show,
+                    capture,
+                    begun,
+                    placed,
+                }) => {
                     let windows = window_server::on_screen_windows(screen, LEVEL);
                     let (own, windows): (Vec<_>, Vec<_>) =
                         windows.into_iter().partition(|window| window.pid == std::process::id() as pid_t);
@@ -586,8 +608,10 @@ pub(super) fn run(jobs: mpsc::Receiver<Job>, reactor: actor::Sender<Event>) {
                             return Err("a tab bar is on screen");
                         }
                         let ids = to_capture(&windows, &placed).ok_or("a protected window")?;
+                        let _ = begun.send(());
                         self::capture(&ids, screen, scale).ok_or("failed")
                     });
+                    drop(begun);
                     debug!(cover = ?shown, capture = ?image.as_ref().map(|_| ()), "switch");
                     if shown.is_err() && let Some(panel) = panels.get_mut(&space) {
                         panel.hide();
