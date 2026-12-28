@@ -7,6 +7,7 @@
 mod animation;
 mod changes;
 mod claims;
+mod cover;
 mod events;
 pub(crate) mod focus;
 mod gesture;
@@ -214,6 +215,8 @@ pub enum Event {
     /// WindowServer moved a window that has no pending write.
     #[serde(skip)]
     WindowServerMoved,
+    #[serde(skip)]
+    CoverDone(cover::Done),
     #[serde(skip)]
     OverviewSelectWorkspace {
         display: String,
@@ -1110,6 +1113,20 @@ impl Reactor {
         let (animation_tx, animation_rx) = AnimationSender::channel();
         reactor.animation_tx = Some(animation_tx);
         let reactor = Rc::new(RefCell::new(reactor));
+        let events_tx = reactor.borrow().channels.events_tx.clone();
+        if !objc2_core_graphics::CGPreflightScreenCaptureAccess() {
+            tracing::info!("no Screen Recording access: workspace switches are not covered");
+        } else if let Some(events_tx) = events_tx {
+            let (jobs_tx, jobs) = std::sync::mpsc::channel();
+            reactor.borrow_mut().workspace_switch_manager.covers.jobs = Some(jobs_tx);
+            std::thread::Builder::new()
+                .name("rift-cover".into())
+                .spawn(move || {
+                    crate::sys::dispatch::set_current_thread_user_interactive();
+                    cover::run(jobs, events_tx);
+                })
+                .expect("cover thread");
+        }
         let presenter = std::thread::Builder::new()
             .name("rift-presenter".into())
             .spawn(move || {
@@ -1131,7 +1148,9 @@ impl Reactor {
                 let reactor = reactor.borrow();
                 let parks = reactor.workspace_switch_manager.held_parks.values();
                 let parks = parks.filter_map(|held| held.due());
-                reactor.focus.deadline().into_iter().chain(parks).min()
+                let covers = reactor.workspace_switch_manager.covers.up.values();
+                let covers = covers.map(|cover| cover.due());
+                reactor.focus.deadline().into_iter().chain(parks).chain(covers).min()
             };
             if deadline != armed_deadline {
                 timer.set_next_fire(
@@ -1224,6 +1243,17 @@ impl Reactor {
 
     fn handle_loop_event(&mut self, event: Event) {
         Self::note_windowserver_activity(&event);
+        if self.uncovers(&event) {
+            if !self.workspace_switch_manager.covers.up.is_empty() {
+                // Only the name: the rest may hold a title.
+                let event = format!("{event:?}");
+                let kind = event.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
+                self.workspace_switch_manager.covers.hide_all(kind);
+            }
+            if matches!(event, Event::SpaceStateChanged(_)) {
+                self.workspace_switch_manager.covers.shots.clear();
+            }
+        }
         // Check before fast paths (mouse, gestures, queries that commit a
         // presentation) and before queued invalidation reaches this thread.
         if self.should_quarantine_unstable_topology(&event) {
@@ -1256,6 +1286,10 @@ impl Reactor {
             Event::WindowServerMoved => {
                 self.release_parks(Instant::now());
                 self.raise_over_old_windows();
+                return;
+            }
+            Event::CoverDone(done) => {
+                self.cover_done(done);
                 return;
             }
             Event::WindowServerReordered(wsid) => {
@@ -1492,7 +1526,13 @@ impl Reactor {
         if matches!(event, Event::DragMotion(..)) {
             self.handle_event_inner(event);
         } else {
+            let command = matches!(event, Event::Command(_));
+            let last_switch = self.workspace_switch_manager.covers.last_switch();
             self.handle_event_traced(event);
+            // Any other command changes what is beneath the image.
+            if command && last_switch == self.workspace_switch_manager.covers.last_switch() {
+                self.workspace_switch_manager.covers.hide_all("command");
+            }
         }
     }
 

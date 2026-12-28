@@ -750,7 +750,10 @@ impl Reactor {
     /// may be drawn again: the user need not wait for the old ones to leave.
     pub(super) fn raise_over_old_windows(&mut self) {
         let held = self.workspace_switch_manager.held_parks.iter();
-        let waiting = held.filter(|(_, held)| held.redraws() && !held.raised);
+        let covers = &self.workspace_switch_manager.covers.up;
+        let waiting = held.filter(|(space, held)| {
+            held.redraws() && !held.raised && !covers.contains_key(*space)
+        });
         // Once the switch has given the keyboard to its window, which keeps it.
         let Some((space, target, mut order)) = waiting.map(|(&space, _)| space).find_map(|space| {
             let target = self.main_window().filter(|_| !self.blocks_stacking(space))?;

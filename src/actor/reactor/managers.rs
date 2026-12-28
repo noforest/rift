@@ -7,6 +7,7 @@ use rift_protocol::StackInfo;
 use tracing::trace;
 
 use super::changes::SpaceChange;
+use super::cover::{Capture, Covers};
 use super::parking_occluders::ParkingOccluders;
 use super::{Changes, Event, Presentation, TransactionId, WorkspaceSwitchOrigin};
 use crate::actor;
@@ -142,6 +143,7 @@ pub struct WorkspaceSwitchManager {
     pub pending_workspace_switch_origin: Option<WorkspaceSwitchOrigin>,
     auto_rollback: Option<AutoSwitchRollback>,
     pub(super) held_parks: HashMap<SpaceId, HeldParks>,
+    pub(super) covers: Covers,
 }
 
 /// Writes hiding the workspace a switch left, held until its replacement has
@@ -158,6 +160,8 @@ pub(super) struct HeldParks {
     pub(super) settle: Duration,
     /// Whether the windows to show were brought in front of the old ones.
     pub(super) raised: bool,
+    /// The image being taken of the windows to park.
+    pub(super) capture: Option<Capture>,
 }
 
 impl HeldParks {
@@ -169,6 +173,9 @@ impl HeldParks {
 
     /// When the parks are due if nothing else happens.
     pub(super) fn due(&self) -> Option<Instant> {
+        if let Some(capture) = &self.capture {
+            return Some(capture.until);
+        }
         let landed = self.reveals.iter().map(|&(_, _, landed)| landed);
         let landed = landed.collect::<Option<Vec<_>>>().and_then(|all| all.into_iter().max());
         landed.map(|at| at + self.settle).or(self.deadline)

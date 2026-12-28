@@ -16,7 +16,8 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGError, CGEvent, CGWindowID, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
-    kCGWindowLayer, kCGWindowName, kCGWindowOwnerName,
+    kCGWindowLayer, kCGWindowName, kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
+    kCGWindowSharingState,
 };
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -559,6 +560,38 @@ fn get_windows_raw<T: Type>(
     }
 }
 
+pub(crate) struct OnScreen {
+    pub(crate) id: u32,
+    pub(crate) frame: CGRect,
+    pub(crate) layer: i32,
+    pub(crate) own: bool,
+    /// Whether its app keeps it out of captures.
+    pub(crate) protected: bool,
+}
+
+/// The windows on `screen` up to level `top`, front to back, desktop included.
+pub(crate) fn on_screen_windows(screen: CGRect, top: i32) -> Vec<OnScreen> {
+    let list = get_windows_raw::<CFDictionary<CFString, CFType>>(
+        CGWindowListOption::OptionOnScreenOnly,
+        kCGNullWindowID,
+    );
+    let window = |entry: CFRetained<CFDictionary<CFString, CFType>>| {
+        let number = |key| i32::try_from(get_num(&entry, key)?).ok();
+        let id = get_num(&entry, unsafe { kCGWindowNumber })?.try_into().ok()?;
+        let window = OnScreen {
+            id,
+            frame: get_window_frame(WindowServerId::new(id))?,
+            layer: number(unsafe { kCGWindowLayer })?,
+            own: number(unsafe { kCGWindowOwnerPID }) == Some(std::process::id() as i32),
+            // kCGWindowSharingNone
+            protected: number(unsafe { kCGWindowSharingState }) == Some(0),
+        };
+        let seen = window.frame.intersection(&screen).area() > 0.;
+        (window.layer <= top && seen).then_some(window)
+    };
+    list.iter().filter_map(window).collect()
+}
+
 fn get_visible_windows_raw<T: Type>() -> CFRetained<CFArray<T>> {
     get_windows_raw(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
@@ -609,6 +642,9 @@ pub(crate) fn get_window_frame(id: WindowServerId) -> Option<CGRect> {
 pub(crate) fn get_window_frame(id: WindowServerId) -> Option<CGRect> {
     TEST_WINDOW_FRAME_OVERRIDE.with_borrow(|frames| frames.get(&id.as_u32()).copied().flatten())
 }
+
+#[cfg(test)]
+pub fn clear_window_frame_overrides() { TEST_WINDOW_FRAME_OVERRIDE.take(); }
 
 #[cfg(test)]
 pub fn set_window_frame_override(id: WindowServerId, frame: Option<CGRect>) {

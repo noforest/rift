@@ -16,7 +16,7 @@ use crate::sys::window_server::{self, WindowServerId};
 
 const MAX_COVER_WIDTH: f64 = 3.0;
 const CAPTURE_SETTLE_TIME: Duration = Duration::from_millis(200);
-const COVER_LEVEL: i32 = kCGUtilityWindowLevel - 1;
+pub(super) const COVER_LEVEL: i32 = kCGUtilityWindowLevel - 1;
 
 struct ParkedWindow {
     location: ParkingLocation,
@@ -88,6 +88,11 @@ impl ParkingOccluders {
 
     pub(super) fn physical_bounds(&self, screen: &ScreenInfo) -> CGRect {
         self.physical.get(&screen.id).copied().unwrap_or(screen.frame)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_physical_bounds(&mut self, id: ScreenId, bounds: CGRect) {
+        self.physical.insert(id, bounds);
     }
 
     pub(super) fn known_physical_bounds(&self, id: ScreenId) -> Option<CGRect> {

@@ -765,9 +765,11 @@ impl AnimationManager {
                 .collect(),
         );
         let switching = presentation == Presentation::WorkspaceSwitch;
+        let capture = switching.then(|| reactor.cover_switch(space, layout)).flatten();
         let held_parks = &mut reactor.workspace_switch_manager.held_parks;
         if switching {
             let held = held_parks.entry(space).or_default();
+            held.capture = held.capture.take().or(capture);
             (held.returning, held.raised) = (false, false);
         }
         // Outside a switch too: an old window that moves during the hold is parked again.
@@ -930,7 +932,9 @@ impl Reactor {
             } else {
                 Duration::ZERO
             };
-            if !held.parks.is_empty() && !held.reveals.is_empty() && Some(now) < held.due() {
+            let _ = held.capture.take_if(|capture| capture.until <= now);
+            let landing = !held.reveals.is_empty() && Some(now) < held.due();
+            if held.capture.is_some() || !held.parks.is_empty() && landing {
                 return true;
             }
             // Only a wait that ran to its end gave the new windows the time to draw.
@@ -952,6 +956,7 @@ impl Reactor {
                 self.windows.note_drawn(window, now);
             }
         }
+        self.lift_covers(now);
     }
 
     /// Whether a window to show may have to be drawn again where the wallpaper is not seen yet:
@@ -974,7 +979,7 @@ impl Reactor {
 }
 
 /// Apps clamp sizes, so only the centers tell.
-fn is_in_place(frame: CGRect, target: CGRect) -> bool {
+pub(super) fn is_in_place(frame: CGRect, target: CGRect) -> bool {
     frame.contains(target.mid()) || target.contains(frame.mid())
 }
 

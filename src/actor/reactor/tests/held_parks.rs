@@ -6,13 +6,13 @@ use crate::actor::app::FrameMode;
 use crate::sys::executor::Executor;
 use crate::sys::timer::Timer;
 
-const SCREEN: CGRect = CGRect {
+pub(super) const SCREEN: CGRect = CGRect {
     origin: CGPoint { x: 0., y: 0. },
     size: CGSize { width: 1000., height: 1000. },
 };
 
 /// One settled window per workspace, each in its own app, with the first one shown.
-fn one_window_per_workspace(count: usize) -> (Apps, Reactor) {
+pub(super) fn one_window_per_workspace(count: usize) -> (Apps, Reactor) {
     let (mut apps, mut reactor) = test_context();
     reactor.handle_event(space_state_event(vec![SCREEN], vec![Some(SpaceId::new(1))]));
     for idx in 0..count {
@@ -26,7 +26,7 @@ fn one_window_per_workspace(count: usize) -> (Apps, Reactor) {
     (apps, reactor)
 }
 
-fn app(pid: pid_t) -> WindowId { WindowId::new(pid, 1) }
+pub(super) fn app(pid: pid_t) -> WindowId { WindowId::new(pid, 1) }
 
 /// Switches, then moves the deadline out of reach of a slow machine.
 fn switch(reactor: &mut Reactor, workspace: usize) {
@@ -166,7 +166,7 @@ fn a_new_window_bound_for_a_hidden_workspace_is_parked_before_it_resizes() {
 }
 
 /// Where WindowServer shows a parked window.
-const PARKED: CGRect = CGRect {
+pub(super) const PARKED: CGRect = CGRect {
     origin: CGPoint { x: 999., y: 999. },
     size: SCREEN.size,
 };

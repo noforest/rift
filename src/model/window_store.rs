@@ -1236,6 +1236,12 @@ impl WindowStore {
         times.is_none_or(|(shown, drawn)| shown - drawn > CONTENTS_LIFETIME)
     }
 
+    /// Whether `window` was known to be drawn too recently to have lost its contents.
+    pub(crate) fn has_contents(&self, window: WindowId, now: Instant) -> bool {
+        let drawn = self.record(window).and_then(|record| record.drawn_at);
+        drawn.is_some_and(|drawn| now - drawn <= CONTENTS_LIFETIME)
+    }
+
     pub(crate) fn opened_at(&self, window: WindowId) -> Option<Instant> {
         self.record(window).and_then(|record| record.opened_at).or_else(|| {
             self.window_servers.get(&WindowServerId::new(window.idx.get()))?.observed
