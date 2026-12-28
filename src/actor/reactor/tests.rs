@@ -12076,6 +12076,7 @@ fn native_tab_opened_or_selected_on_a_hidden_workspace_keeps_its_groups_slot() {
         info.has_native_tabs = true;
         window_server::set_window_frame_override(old_wsid, Some(info.frame));
         window_server::set_window_ordered_in_override(old_wsid, Some(false));
+        reactor.urgent_windows.insert(old);
         if invalidated {
             reactor.handle_event(Event::WindowInvalidated(
                 old,
@@ -12090,6 +12091,7 @@ fn native_tab_opened_or_selected_on_a_hidden_workspace_keeps_its_groups_slot() {
         assert_eq!(reactor.test_workspace_for_window(space, new), Some(workspace));
         assert_eq!(reactor.windows.workspace_windows(workspace), vec![new]);
         assert!(!reactor.windows.contains_window(old));
+        assert!(reactor.urgent_windows.contains(&new), "the mark follows the tab");
     }
 
     reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));

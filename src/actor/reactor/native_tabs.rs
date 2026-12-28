@@ -121,6 +121,14 @@ impl Reactor {
             .collect();
         for wid in background {
             debug!(?wid, "Retiring a window that became a background tab");
+            if self.urgent_windows.contains(&wid) {
+                let workspace = self.windows.workspace_for_window(wid);
+                let group = visible.iter().copied().find(|&other| {
+                    self.windows.workspace_for_window(other) == workspace
+                        && self.windows.window(other).is_some_and(|w| w.info.has_native_tabs)
+                });
+                self.urgent_windows.extend(group);
+            }
             self.retire_window(changes, wid);
         }
     }

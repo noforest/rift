@@ -161,6 +161,9 @@ impl Reactor {
 
     fn replace_window_references(&mut self, old: WindowId, replacement: Option<WindowId>) {
         self.main_window_tracker.replace_window(old, replacement);
+        if self.urgent_windows.remove(&old) {
+            self.urgent_windows.extend(replacement);
+        }
         if self.focus.pending().is_some_and(|intent| intent.window == old) {
             self.cancel_focus();
         }
