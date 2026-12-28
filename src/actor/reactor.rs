@@ -285,6 +285,8 @@ pub enum Event {
     StackFinished(u64),
     #[serde(skip)]
     FocusInput,
+    /// A new process, well before `ApplicationLaunched`: its app does not answer yet.
+    ApplicationStarting(pid_t, AppInfo),
     WindowCreated(
         WindowId,
         WindowInfo,
@@ -1246,9 +1248,9 @@ impl Reactor {
         if self.uncovers(&event) {
             if !self.workspace_switch_manager.covers.up.is_empty() {
                 // Only the name: the rest may hold a title.
-                let event = format!("{event:?}");
-                let kind = event.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
-                self.workspace_switch_manager.covers.hide_all(kind);
+                let name = format!("{event:?}");
+                let kind = name.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
+                self.workspace_switch_manager.covers.hide_all(cover::ends_live(&event), kind);
             }
             if matches!(event, Event::SpaceStateChanged(_)) {
                 self.workspace_switch_manager.covers.shots.clear();
@@ -1286,6 +1288,10 @@ impl Reactor {
             Event::WindowServerMoved => {
                 self.release_parks(Instant::now());
                 self.raise_over_old_windows();
+                return;
+            }
+            Event::ApplicationStarting(pid, info) => {
+                self.prepare_cover(pid, &info);
                 return;
             }
             Event::CoverDone(done) => {
@@ -1531,7 +1537,7 @@ impl Reactor {
             self.handle_event_traced(event);
             // Any other command changes what is beneath the image.
             if command && last_switch == self.workspace_switch_manager.covers.last_switch() {
-                self.workspace_switch_manager.covers.hide_all("command");
+                self.workspace_switch_manager.covers.hide_all(false, "command");
             }
         }
     }
@@ -2119,6 +2125,12 @@ impl Reactor {
                     .filter(|(info, _, _)| tracked_window.is_none_or(|wid| wid.pid == info.pid));
                 if let Some((info, native, _)) = queried {
                     let space = resolved.unwrap_or(sid);
+                    if tracked_window.is_none()
+                        && info.layer == 0
+                        && matches!(kind, SpaceEventKind::User)
+                    {
+                        self.cover_opening(space, wsid, info.pid);
+                    }
                     self.transient_focus.native(info.id, info.pid, space, native);
                     if let Some(wid) = tracked_window {
                         self.windows.track_window_server_info(info);
@@ -2689,7 +2701,7 @@ impl Reactor {
                 self.stack_finished(generation);
                 return Ok(());
             }
-            Event::FocusInput => return Ok(()),
+            Event::FocusInput | Event::ApplicationStarting(..) => return Ok(()),
             Event::ConfigUpdated(new_cfg) => {
                 if new_cfg.virtual_workspaces.mode == crate::common::config::WorkspaceMode::Global
                     && !crate::sys::screen::displays_have_separate_spaces()

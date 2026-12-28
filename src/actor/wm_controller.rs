@@ -396,6 +396,9 @@ impl WmController {
                 }
             }
             AppLaunch(pid, info, source) => {
+                if source == AppDiscoverySource::Process {
+                    self.events_tx.send(Event::ApplicationStarting(pid, info.clone()));
+                }
                 self.new_app(pid, info, source, Some(Instant::now() + APP_LAUNCH_TIMEOUT));
             }
             AppGloballyActivated(pid) => {

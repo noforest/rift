@@ -564,7 +564,7 @@ pub(crate) struct OnScreen {
     pub(crate) id: u32,
     pub(crate) frame: CGRect,
     pub(crate) layer: i32,
-    pub(crate) own: bool,
+    pub(crate) pid: pid_t,
     /// Whether its app keeps it out of captures.
     pub(crate) protected: bool,
 }
@@ -582,7 +582,7 @@ pub(crate) fn on_screen_windows(screen: CGRect, top: i32) -> Vec<OnScreen> {
             id,
             frame: get_window_frame(WindowServerId::new(id))?,
             layer: number(unsafe { kCGWindowLayer })?,
-            own: number(unsafe { kCGWindowOwnerPID }) == Some(std::process::id() as i32),
+            pid: number(unsafe { kCGWindowOwnerPID })?,
             // kCGWindowSharingNone
             protected: number(unsafe { kCGWindowSharingState }) == Some(0),
         };

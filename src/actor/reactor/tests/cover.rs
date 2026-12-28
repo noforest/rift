@@ -56,7 +56,7 @@ fn switch(reactor: &mut Reactor, jobs: &Receiver<Job>, workspace: usize) -> (u64
     reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(workspace));
     let switches = jobs.try_iter().filter_map(|job| match job {
         Job::Switch { id, show, capture, .. } => Some((id, show.is_ok(), capture.is_ok())),
-        Job::Hide(_) => None,
+        _ => None,
     });
     switches.last().expect("a switch to cover")
 }
@@ -233,7 +233,7 @@ fn an_image_is_of_the_whole_display_and_not_only_of_its_usable_area() {
     reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
     let screens = jobs.try_iter().filter_map(|job| match job {
         Job::Switch { screen, .. } => Some(screen),
-        Job::Hide(_) => None,
+        _ => None,
     });
     assert_eq!(screens.collect::<Vec<_>>(), [display]);
 }
@@ -331,7 +331,7 @@ fn rapid_switches_end_without_a_cover() {
 #[test]
 fn a_protected_window_leaves_no_image() {
     let window =
-        |id, protected| OnScreen { id, frame: SCREEN, layer: 0, own: false, protected };
+        |id, protected| OnScreen { id, frame: SCREEN, layer: 0, pid: 1, protected };
     let placed = [(1, true), (2, false)].into_iter().collect();
     let windows = [window(1, false), window(2, true), window(3, false)];
     assert_eq!(to_capture(&windows, &placed), Some(vec![1, 3]));
@@ -370,7 +370,7 @@ fn the_new_windows_are_not_raised_under_a_cover() {
     reactor.cancel_focus();
     for covered in [true, false] {
         if !covered {
-            reactor.workspace_switch_manager.covers.hide_all("test");
+            reactor.workspace_switch_manager.covers.hide_all(true, "test");
         }
         let held = reactor.workspace_switch_manager.held_parks.get_mut(&space()).unwrap();
         held.settle = HeldParks::REDRAW;
@@ -446,4 +446,79 @@ fn the_cover_thread_wakes_at_the_limit_without_the_reactor() {
     assert!(matches!(next_job(&jobs, Some(limit)), Ok(Some(Job::Hide(_)))));
     drop(jobs_tx);
     assert!(next_job(&jobs, Some(limit)).is_err() && next_job(&jobs, None).is_err());
+}
+
+/// An app on screen, and app 1234, which a rule sends to the second workspace, without a window.
+fn opening(workspace: usize) -> (Apps, Reactor, Receiver<Job>) {
+    use crate::common::config::{AppWorkspaceRule, VirtualWorkspaceSettings};
+    window_server::clear_window_frame_overrides();
+    let mut apps = Apps::new();
+    let mut reactor = test_reactor_with_workspace_settings(&VirtualWorkspaceSettings {
+        app_rules: vec![AppWorkspaceRule {
+            app_id: Some("com.testapp1234".into()),
+            workspace: Some(WorkspaceSelector::Index(workspace)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    reactor.config.settings.auto_switch_workspace_on_activation = false;
+    apps.make_app_and_settle_on_screen(&mut reactor, SCREEN, space(), 1, make_windows(1));
+    reactor.handle_events(apps.make_app(1234, vec![]));
+    apps.simulate_until_quiet(&mut reactor);
+    let (jobs_tx, jobs) = channel();
+    reactor.workspace_switch_manager.covers.jobs = Some(jobs_tx);
+    (apps, reactor, jobs)
+}
+
+fn new_window() -> WindowServerId { WindowServerId::new(12_340_001) }
+
+#[test]
+fn a_window_bound_for_a_hidden_workspace_is_covered_until_it_is_parked() {
+    let (_apps, mut reactor, jobs) = opening(1);
+    let info = reactor.apps[&1234].info.clone();
+    reactor.handle_loop_event(Event::ApplicationStarting(1234, info));
+    assert!(matches!(jobs.try_recv(), Ok(Job::Ready(live)) if live.pids == [1234]));
+    assert!(!is_up(&reactor));
+
+    reactor.handle_loop_event(Event::WindowServerAppeared(new_window(), space(), SpaceEventKind::User));
+    assert!(jobs.try_iter().any(|job| matches!(job, Job::Open(..))));
+    // Moved away before it is on screen, where its app then puts it back.
+    let lift = |reactor: &mut Reactor, frame, ordered_in| {
+        window_server::set_window_frame_override(new_window(), Some(frame));
+        window_server::set_window_ordered_in_override(new_window(), Some(ordered_in));
+        reactor.focus.stacking = None;
+        reactor.lift_covers(Instant::now());
+        reactor.lift_covers(Instant::now() + HeldParks::REDRAW);
+        is_up(reactor)
+    };
+    assert!(lift(&mut reactor, PARKED, false));
+    assert!(lift(&mut reactor, SCREEN, true));
+    reactor.handle_loop_event(Event::FocusInput);
+    reactor.handle_loop_event(Event::WindowDestroyed(app(1234)));
+    assert!(is_up(&reactor));
+    assert!(!lift(&mut reactor, PARKED, true));
+    assert!(jobs.try_iter().any(|job| matches!(job, Job::Hide(_))));
+    window_server::set_window_ordered_in_override(new_window(), None);
+}
+
+#[test]
+fn a_window_that_opens_here_is_not_covered() {
+    let (_apps, mut reactor, jobs) = opening(0);
+    let info = reactor.apps[&1234].info.clone();
+    reactor.handle_loop_event(Event::ApplicationStarting(1234, info));
+    reactor.handle_loop_event(Event::WindowServerAppeared(new_window(), space(), SpaceEventKind::User));
+    assert!(!is_up(&reactor) && jobs.try_iter().next().is_none());
+}
+
+#[test]
+fn a_live_image_lacks_only_the_windows_being_opened() {
+    let (_apps, mut reactor, jobs) = opening(1);
+    let info = reactor.apps[&1234].info.clone();
+    reactor.handle_loop_event(Event::ApplicationStarting(1234, info));
+    let Ok(Job::Ready(live)) = jobs.try_recv() else { panic!("no image ready") };
+    let window = |id, pid, layer| OnScreen { id, frame: SCREEN, layer, pid, protected: false };
+    let windows = [window(1, 1234, 0), window(2, 1, 0), window(3, 1234, 3)];
+    assert_eq!(live.to_capture(&windows), Some(vec![2, 3]));
+    let hidden = OnScreen { protected: true, ..window(4, 1, 0) };
+    assert_eq!(live.to_capture(&[hidden]), None);
 }
