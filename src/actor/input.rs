@@ -37,8 +37,11 @@ use crate::sys::hotkey::{
 };
 use crate::sys::screen::{CoordinateConverter, SpaceId};
 use crate::sys::timer::Timer;
+use crate::sys::window_server::{Prime, Primed};
 use crate::sys::{gesture, power, window_server};
 
+/// How long a key that quits only goes to the app it was for, if that app lost the keyboard.
+const LOST_PRIME: Duration = Duration::from_secs(1);
 const MOUSE_MOVE_MIN_INTERVAL_NS_NORMAL: u64 = 16_000_000; // 16ms ~= 62 Hz
 const MOUSE_MOVE_MIN_INTERVAL_NS_LOW_POWER: u64 = 32_000_000; // 32ms ~= 31 Hz
 
@@ -67,6 +70,9 @@ pub enum Request {
     SetLowPowerMode(bool),
     SetMissionControlActive(bool, Vec<CGRect>),
     ReleaseMissionControl,
+    /// What to run before a key that can make the active app go.
+    SetPrime(Option<Prime>),
+    AppActivated(crate::sys::app::pid_t),
 }
 
 // The IPC acknowledgement is sent only after this store. The input tap therefore
@@ -132,6 +138,9 @@ pub struct Input {
     hotkeys_active: Cell<bool>,
     wm_sender: wm_controller::Sender,
     mission_control_tx: RefCell<Option<super::mission_control::Sender>>,
+    prime: Cell<Option<Prime>>,
+    /// A prime whose app has yet to get the keyboard back, and when to stop waiting for it.
+    lost_prime: Cell<Option<(Prime, Instant)>>,
 }
 
 impl Drop for Input {
@@ -458,6 +467,8 @@ impl Input {
             hotkeys_active: Cell::new(false),
             wm_sender,
             mission_control_tx: RefCell::new(mission_control_tx),
+            prime: Cell::new(None),
+            lost_prime: Cell::new(None),
         };
         input.install_binding_specs(config.binding_mode_specs);
         input.rebuild_overview_keys(&config.settings.ui.mission_control);
@@ -766,6 +777,11 @@ impl Input {
                     state.layout_mode_by_space.len()
                 );
             }
+            Request::SetPrime(prime) => self.prime.set(prime),
+            Request::AppActivated(pid) => {
+                let lost = self.lost_prime.take();
+                self.lost_prime.set(lost.filter(|(p, _)| pid == p.next || pid == p.current));
+            }
             Request::SetLowPowerMode(enabled) => {
                 if state.low_power_mode != enabled {
                     debug!("low_power_mode changed in event tap: {}", enabled);
@@ -849,6 +865,7 @@ impl Input {
         match event_type {
             CGEventType::LeftMouseDown | CGEventType::RightMouseDown => {
                 self.dropped_mouse_move.set(None);
+                self.lost_prime.set(None);
             }
             // The pointer got there before the key, whose command must win.
             CGEventType::KeyDown => self.publish_dropped_mouse_move(),
@@ -956,6 +973,14 @@ impl Input {
                     )
                 {
                     self.events_tx.send(Event::FocusInput);
+                    self.lost_prime.set(None);
+                }
+                if forward
+                    && event_type == CGEventType::KeyDown
+                    && !self.mission_control_active.get()
+                    && let Some(key @ ('q' | 'h' | 'w')) = event::command_character(event)
+                {
+                    return self.prime_before(event, key != 'w');
                 }
                 forward
             }
@@ -1082,6 +1107,12 @@ impl Input {
                     && !event::is_rift_synthetic_event(event)
                 {
                     self.events_tx.send(Event::FocusInput);
+                    if let Some(prime) = self.prime.get()
+                        && prime.is_at_close_button(CGEvent::location(Some(event)))
+                        && prime.is_only_window()
+                    {
+                        self.run_prime(prime, None);
+                    }
                 }
                 true
             }
@@ -1258,6 +1289,40 @@ impl Input {
         Some(CGEvent::location(Some(event)))
     }
 
+    /// Choose the app that macOS activates next before `event` makes the active app go: always, or
+    /// only if it has a single window. Returns whether to forward `event`.
+    fn prime_before(&self, event: &CGEvent, always: bool) -> bool {
+        // Another app has the keyboard: only the one the key was for may get it.
+        if let Some((prime, until)) = self.lost_prime.take()
+            && Instant::now() < until
+            && !prime.has_keyboard()
+            && prime.is_unfinished()
+        {
+            self.lost_prime.set(Some((prime, until)));
+            prime.insist(Some(event));
+            return false;
+        }
+        match self.prime.get().filter(|prime| always || prime.is_only_window()) {
+            Some(prime) => self.run_prime(prime, Some(event)) != Primed::Lost,
+            None => true,
+        }
+    }
+
+    /// On this thread, which holds back the keys meanwhile.
+    fn run_prime(&self, prime: Prime, key: Option<&CGEvent>) -> Primed {
+        let result = prime.run(|| self.events_tx.send(Event::Priming(prime)));
+        debug!(?prime, ?result, "chose the app that macOS activates next");
+        match result {
+            Primed::Skipped => {}
+            Primed::Done => self.prime.set(None),
+            Primed::Lost => {
+                self.lost_prime.set(Some((prime, Instant::now() + LOST_PRIME)));
+                prime.insist(key);
+            }
+        }
+        result
+    }
+
     fn handle_keyboard_event(
         &self,
         event_type: CGEventType,
@@ -1356,6 +1421,17 @@ impl Input {
                         {
                             self.send_overview(super::mission_control::Event::Input(input));
                             continue;
+                        }
+                        // Here, so that it is over before the other steps start.
+                        if !self.mission_control_active.get()
+                            && matches!(
+                                cmd.steps().next(),
+                                Some(WmCommand::Wm(wm_controller::WmCmd::PrepareCloseWindow))
+                            )
+                            && let Some(prime) = self.prime.get()
+                            && prime.is_only_window()
+                        {
+                            self.run_prime(prime, None);
                         }
                         match cmd {
                             WmCommand::Wm(wm_controller::WmCmd::BindingMode(target)) => {
@@ -2723,6 +2799,182 @@ mod tests {
                 rx.try_recv().is_err(),
                 "releasing a cancelled opener must not activate again"
             );
+        }
+    }
+
+    const PRIME: Prime = Prime {
+        next: 2,
+        current: 1,
+        window: window_server::WindowServerId(1),
+    };
+
+    fn key_down(key: &str, flags: CGEventFlags) -> CFRetained<CGEvent> {
+        let event = CGEvent::new_keyboard_event(None, 12, true).unwrap();
+        CGEvent::set_flags(Some(&event), flags);
+        let text: Vec<u16> = key.encode_utf16().collect();
+        unsafe { CGEvent::keyboard_set_unicode_string(Some(&event), 1, text.as_ptr()) };
+        event
+    }
+
+    fn click(x: f64, y: f64) -> CFRetained<CGEvent> {
+        let (point, button) = (CGPoint::new(x, y), objc2_core_graphics::CGMouseButton::Left);
+        CGEvent::new_mouse_event(None, CGEventType::LeftMouseDown, point, button).unwrap()
+    }
+
+    fn primed(events: &mut actor::Receiver<Event>) -> bool {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|(_, event)| matches!(event, Event::Priming(PRIME)))
+    }
+
+    #[test]
+    fn a_key_that_can_end_the_app_first_chooses_the_next_one() {
+        use CGEventFlags as Flags;
+        let command = Flags::MaskCommand;
+        for (key, flags, only_window, result, runs, forwards) in [
+            // The A key of a French keyboard has the code of Q.
+            ("q", command, false, Primed::Done, true, true),
+            ("a", command, true, Primed::Done, false, true),
+            ("Q", command | Flags::MaskAlphaShift, false, Primed::Done, true, true),
+            ("h", command, false, Primed::Done, true, true),
+            // Only an app that has no other window can quit with it.
+            ("w", command, true, Primed::Done, true, true),
+            ("w", command, false, Primed::Done, false, true),
+            ("q", command | Flags::MaskShift, true, Primed::Done, false, true),
+            ("h", command | Flags::MaskAlternate, true, Primed::Done, false, true),
+            ("q", Flags::empty(), true, Primed::Done, false, true),
+            ("q", command, true, Primed::Skipped, false, true),
+            // Another app has the keyboard and must not quit.
+            ("q", command, true, Primed::Lost, true, false),
+        ] {
+            window_server::TEST_PRIMED.set(result);
+            window_server::TEST_ONLY_WINDOW.set(only_window);
+            let (input, _wm_rx, mut events_rx) = input();
+            input.prime.set(Some(PRIME));
+            let forwarded = input.on_event(CGEventType::KeyDown, &key_down(key, flags), None);
+            let case = format!("{key} {flags:?} {only_window} {result:?}");
+            assert_eq!((primed(&mut events_rx), forwarded), (runs, forwards), "{case}");
+            assert_eq!(input.prime.get().is_some(), !(runs && result == Primed::Done), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_quits_never_reaches_another_app_while_the_keyboard_is_lost() {
+        let quit = key_down("q", CGEventFlags::MaskCommand);
+        let press = |input: &Input| input.on_event(CGEventType::KeyDown, &quit, None);
+        let lost = || {
+            window_server::TEST_PRIMED.set(Primed::Lost);
+            window_server::TEST_ACTIVE_APP.set(Some(PRIME.next));
+            window_server::TEST_KEYBOARD_ASKED.set(0);
+            let (input, wm_rx, events_rx) = input();
+            input.prime.set(Some(PRIME));
+            assert!(!press(&input));
+            // The reactor follows the app that has the keyboard, and any prime would be skipped.
+            input.prime.set(None);
+            assert!(!press(&input));
+            assert_eq!(window_server::TEST_KEYBOARD_ASKED.get(), 2);
+            (input, wm_rx, events_rx)
+        };
+        // The app got the keyboard back.
+        let (input, ..) = &lost();
+        window_server::TEST_PRIMED.set(Primed::Done);
+        assert!(press(input));
+        // Too long ago.
+        let (input, ..) = &lost();
+        input.lost_prime.set(Some((PRIME, Instant::now())));
+        assert!(press(input));
+        // The user went to another app.
+        let (input, ..) = &lost();
+        let tab = CGEvent::new_keyboard_event(None, 48, true).unwrap();
+        CGEvent::set_flags(Some(&tab), CGEventFlags::MaskCommand);
+        input.on_event(CGEventType::KeyDown, &tab, None);
+        assert!(press(input));
+        let (input, ..) = &lost();
+        input.on_event(CGEventType::LeftMouseDown, &click(500., 500.), None);
+        assert!(press(input));
+        // Another app came forward, as a hover or a command can do, even if `next` did again since.
+        let (input, ..) = &lost();
+        window_server::TEST_ACTIVE_APP.set(Some(3));
+        assert!(press(input));
+        let (recovery_tx, _recovery_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (input, ..) = &lost();
+        input.on_request(Request::AppActivated(PRIME.next), &recovery_tx);
+        assert!(!press(input));
+        input.on_request(Request::AppActivated(3), &recovery_tx);
+        assert!(press(input));
+        // The app is gone.
+        let (input, ..) = &lost();
+        window_server::TEST_GONE_APP.set(Some(PRIME.current));
+        assert!(press(input));
+    }
+
+    #[test]
+    fn a_lost_prime_does_not_take_the_keyboard_from_a_third_app() {
+        window_server::TEST_PRIMED.set(Primed::Lost);
+        window_server::TEST_ACTIVE_APP.set(Some(3));
+        let (input, _wm_rx, _events_rx) = input();
+        input.prime.set(Some(PRIME));
+        // The key was for the app that lost the keyboard, not for this one.
+        let quit = key_down("q", CGEventFlags::MaskCommand);
+        assert!(!input.on_event(CGEventType::KeyDown, &quit, None));
+        assert_eq!(window_server::TEST_KEYBOARD_ASKED.get(), 0);
+    }
+
+    #[test]
+    fn a_press_on_the_close_button_of_an_only_window_chooses_the_next_app() {
+        let size = objc2_core_foundation::CGSize::new(400., 400.);
+        let frame = CGRect::new(CGPoint::new(100., 100.), size);
+        window_server::set_window_frame_override(PRIME.window, Some(frame));
+        for (x, y, only_window, covered, runs) in [
+            (115., 115., true, false, true),
+            (115., 115., false, false, false),
+            (115., 115., true, true, false),
+            (131., 143., true, false, true),
+            // Minimize, then below the title bar.
+            (134., 121., true, false, false),
+            (119., 146., true, false, false),
+        ] {
+            let front = window_server::WindowServerId::new(if covered { 9 } else { 1 });
+            window_server::TEST_WINDOW_AT_POINT.set(Some(front));
+            window_server::TEST_ONLY_WINDOW.set(only_window);
+            for result in [Primed::Done, Primed::Lost] {
+                window_server::TEST_PRIMED.set(result);
+                let (input, _wm_rx, mut events_rx) = input();
+                input.prime.set(Some(PRIME));
+                assert!(input.on_event(CGEventType::LeftMouseDown, &click(x, y), None));
+                let case = (x, y, only_window, covered);
+                assert_eq!(primed(&mut events_rx), runs, "{case:?}");
+            }
+        }
+        window_server::set_window_frame_override(PRIME.window, None);
+        window_server::TEST_WINDOW_AT_POINT.set(None);
+    }
+
+    #[test]
+    fn a_binding_can_choose_the_next_app_before_it_runs_a_program() {
+        let exec = r#"{ exec = ["true", "x"] }"#;
+        for (binding, only_window, runs) in [
+            (format!(r#"["prepare_close_window", {exec}]"#), true, true),
+            (format!(r#"["prepare_close_window", {exec}]"#), false, false),
+            (r#""prepare_close_window""#.into(), true, true),
+            // Too late once the program started, and alone a program can do anything.
+            (format!(r#"[{exec}, "prepare_close_window"]"#), true, false),
+            (exec.into(), true, false),
+        ] {
+            window_server::TEST_ONLY_WINDOW.set(only_window);
+            let config = format!("[settings]\n[keys]\n\"Q\" = {binding}\n");
+            let specs = Config::parse(&config).unwrap().binding_mode_specs;
+            let command = specs[0].1[0].1.clone();
+            let (input, mut wm_rx, mut events_rx) = input();
+            input.prime.set(Some(PRIME));
+            input.hotkeys_active.set(true);
+            input.install_binding_specs(specs);
+            let event = key_down("q", CGEventFlags::empty());
+            assert!(!input.on_event(CGEventType::KeyDown, &event, None));
+            assert_eq!(primed(&mut events_rx), runs, "{binding}");
+            // The other thread still gets the whole binding.
+            let (_, sent) = wm_rx.try_recv().unwrap();
+            assert!(matches!(sent, WmEvent::Command(sent) if sent == command), "{binding}");
+            assert!(wm_rx.try_recv().is_err());
         }
     }
 

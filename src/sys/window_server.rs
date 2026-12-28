@@ -15,7 +15,7 @@ use objc2_core_foundation::{
     CGSize, Type, kCFBooleanTrue,
 };
 use objc2_core_graphics::{
-    CGError, CGWindowID, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
+    CGError, CGEvent, CGWindowID, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
     kCGWindowLayer, kCGWindowName, kCGWindowOwnerName,
 };
 use once_cell::sync::Lazy;
@@ -997,38 +997,11 @@ pub fn try_space_window_list_for_connection(
         );
     }
 
-    let cf_space_array = cf_array_from_u64s(spaces);
-
-    let mut set_tags: u64 = 0;
-    let mut clear_tags: u64 = 0;
-    let options: u32 = if include_minimized { 0x7 } else { 0x2 };
-
-    let window_list_ref = unsafe {
-        SLSCopyWindowsWithOptionsAndTags(
-            *G_CONNECTION,
-            owner,
-            CFRetained::as_ptr(&cf_space_array).as_ptr(),
-            options,
-            &mut set_tags,
-            &mut clear_tags,
-        )
+    let Some(iterator) = connection_windows(&cf_array_from_u64s(spaces), owner, include_minimized)? else {
+        return Some(Vec::new());
     };
 
-    if window_list_ref.is_null() {
-        return None;
-    }
-
-    let expected = (unsafe { &*window_list_ref }).len() as i32;
-    if expected == 0 {
-        unsafe { CFRelease(window_list_ref as *mut CFType) };
-        return Some(Vec::new());
-    }
-
-    let iterator = WindowIterator::new_from_cfarray(window_list_ref, 0);
-    unsafe { CFRelease(window_list_ref as *mut CFType) };
-    let iterator = iterator?;
-
-    let mut windows = Vec::with_capacity(expected as usize);
+    let mut windows = Vec::new();
 
     while iterator.advance().is_some() {
         let tags = iterator_window_tags(iterator.iter);
@@ -1044,6 +1017,44 @@ pub fn try_space_window_list_for_connection(
     }
 
     Some(windows)
+}
+
+/// The windows of `owner`, or of every app if 0, with those off the screen if `include_hidden`.
+/// None if the query failed, Some(None) if there are none.
+#[cfg_attr(test, allow(dead_code))]
+fn connection_windows(
+    spaces: &CFArray<CFNumber>,
+    owner: u32,
+    include_hidden: bool,
+) -> Option<Option<WindowIterator>> {
+    let mut set_tags: u64 = 0;
+    let mut clear_tags: u64 = 0;
+    let options: u32 = if include_hidden { 0x7 } else { 0x2 };
+
+    let window_list_ref = unsafe {
+        SLSCopyWindowsWithOptionsAndTags(
+            *G_CONNECTION,
+            owner,
+            std::ptr::from_ref(spaces).cast_mut(),
+            options,
+            &mut set_tags,
+            &mut clear_tags,
+        )
+    };
+
+    if window_list_ref.is_null() {
+        return None;
+    }
+
+    let expected = (unsafe { &*window_list_ref }).len() as i32;
+    if expected == 0 {
+        unsafe { CFRelease(window_list_ref as *mut CFType) };
+        return Some(None);
+    }
+
+    let iterator = WindowIterator::new_from_cfarray(window_list_ref, 0);
+    unsafe { CFRelease(window_list_ref as *mut CFType) };
+    Some(Some(iterator?))
 }
 
 /// Resolve the actual key window on `space` from WindowServer state.
@@ -1218,10 +1229,7 @@ pub(crate) fn make_key_window_in_place(
     authorized: impl Fn() -> bool,
 ) -> Result<(), CGError> {
     let psn = ProcessSerialNumber::for_pid(pid)?;
-    let is_front = || {
-        let mut front = ProcessSerialNumber::default();
-        cg_ok(unsafe { _SLPSGetFrontProcess(&mut front) }).is_ok() && psn == front
-    };
+    let is_front = || front_process().is_some_and(|front| front == psn);
     // An app that is already active only changes its key window when it is activated again.
     if is_front() && authorized() {
         let mut event = [0u8; 0x100];
@@ -1243,6 +1251,28 @@ pub(crate) fn make_key_window_in_place(
     }
     make_key_window_with_psn(psn, wsid, authorized)
 }
+
+fn front_process() -> Option<ProcessSerialNumber> {
+    let mut front = ProcessSerialNumber::default();
+    cg_ok(unsafe { _SLPSGetFrontProcess(&mut front) }).ok()?;
+    Some(front)
+}
+
+/// Whether `pid` is the active app right now. None if macOS does not tell.
+#[cfg(not(test))]
+pub fn is_active_app(pid: pid_t) -> Option<bool> {
+    let front = front_process()?;
+    Some(ProcessSerialNumber::for_pid(pid).is_ok_and(|psn| psn == front))
+}
+
+#[cfg(not(test))]
+fn is_running(pid: pid_t) -> bool { ProcessSerialNumber::for_pid(pid).is_ok() }
+
+#[cfg(test)]
+fn is_running(pid: pid_t) -> bool { TEST_GONE_APP.get() != Some(pid) }
+
+#[cfg(test)]
+pub fn is_active_app(pid: pid_t) -> Option<bool> { TEST_ACTIVE_APP.get().map(|app| app == pid) }
 
 fn make_key_window_with_psn(
     psn: ProcessSerialNumber,
@@ -1276,6 +1306,157 @@ fn make_key_window_with_psn(
     Ok(())
 }
 
+/// Has macOS activate `next` once `current`, the active app, is gone: it picks the app that was
+/// active just before, and has that app raise its window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prime {
+    pub next: pid_t,
+    pub current: pid_t,
+    /// The window of `current` that has the keyboard.
+    pub window: WindowServerId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Primed {
+    /// `current` did not have the keyboard.
+    Skipped,
+    Done,
+    /// `current` did not get the keyboard back in time.
+    Lost,
+}
+
+impl Prime {
+    /// Activate `next` without its windows, then `current` again. No window moves. `announce` runs
+    /// before the first change.
+    #[cfg(not(test))]
+    pub fn run(self, announce: impl FnOnce()) -> Primed {
+        const NO_WINDOWS: u32 = 0x400;
+        const LIMIT: std::time::Duration = std::time::Duration::from_millis(50);
+        let psn = |pid| ProcessSerialNumber::for_pid(pid).ok();
+        let Some((next, current)) = psn(self.next).zip(psn(self.current)) else {
+            return Primed::Skipped;
+        };
+        if !self.has_keyboard() {
+            return Primed::Skipped;
+        }
+        announce();
+        let _ = cg_ok(unsafe { _SLPSSetFrontProcessWithOptions(&next, 0, NO_WINDOWS) });
+        let _ = make_key_window_with_psn(current, self.window, || true);
+        let until = std::time::Instant::now() + LIMIT;
+        while !self.has_keyboard() {
+            if std::time::Instant::now() >= until {
+                return Primed::Lost;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Primed::Done
+    }
+
+    /// Whether `current` has no other window, so that it may quit with it. Asks WindowServer, as
+    /// Rift does not know them all.
+    #[cfg(not(test))]
+    pub fn is_only_window(self) -> bool {
+        let mut owner = 0;
+        let Ok(current) = ProcessSerialNumber::for_pid(self.current) else { return false };
+        if unsafe { SLSGetConnectionIDForPSN(*G_CONNECTION, &current, &mut owner) } != 0
+            || owner == 0
+        {
+            return false;
+        }
+        let spaces = crate::sys::screen::diagnostic::all_spaces();
+        let spaces = unsafe { CFRetained::cast_unchecked::<CFArray<CFNumber>>(spaces) };
+        connection_windows(&spaces, owner as u32, true).flatten().is_some_and(|query| {
+            has_only_window(
+                (self.current, self.window),
+                std::iter::from_fn(|| {
+                    let window = query.advance()?;
+                    let id = WindowServerId::new(window.window_id());
+                    let shown = window_ordered_in(id) != Some(false);
+                    let invisible = window_is_effectively_invisible(window.alpha(), window.level());
+                    Some((window.pid(), id, iterator_window_tags(window.iter), shown, invisible))
+                }),
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub fn is_only_window(self) -> bool { TEST_ONLY_WINDOW.get() }
+
+    /// Whether `point` is where `window` has its close button. Minimize starts at about 33 points.
+    pub fn is_at_close_button(self, point: CGPoint) -> bool {
+        const CORNER: CGSize = CGSize { width: 32., height: 44. };
+        get_window_frame(self.window)
+            .is_some_and(|frame| CGRect::new(frame.origin, CORNER).contains(point))
+            && get_window_at_point(point) == Some(self.window)
+    }
+
+    #[cfg(not(test))]
+    pub fn has_keyboard(self) -> bool {
+        let Ok(current) = ProcessSerialNumber::for_pid(self.current) else { return false };
+        let (mut key, mut fallback) = (ProcessSerialNumber::default(), 0);
+        front_process().is_some_and(|front| front == current)
+            && cg_ok(unsafe { SLPSGetKeyFocusProcess(&mut key, &mut fallback) }).is_ok()
+            && key == current
+    }
+
+    /// Whether `current` may still get the keyboard back: it runs and no third app came forward.
+    pub fn is_unfinished(self) -> bool {
+        is_running(self.current)
+            && [self.next, self.current].iter().any(|&pid| is_active_app(pid) != Some(false))
+    }
+
+    /// Give `event` to no other app than `current`, and ask for the keyboard for it again unless
+    /// an app came forward for another reason.
+    pub fn insist(self, event: Option<&CGEvent>) {
+        if is_active_app(self.next) == Some(true) {
+            #[cfg(not(test))]
+            let _ = make_key_window(self.current, self.window);
+            #[cfg(test)]
+            TEST_KEYBOARD_ASKED.set(TEST_KEYBOARD_ASKED.get() + 1);
+        }
+        if let Some(_event) = event {
+            #[cfg(not(test))]
+            CGEvent::post_to_pid(self.current, Some(_event));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn run(self, announce: impl FnOnce()) -> Primed {
+        let result = TEST_PRIMED.get();
+        if result != Primed::Skipped {
+            announce();
+        }
+        result
+    }
+
+    #[cfg(test)]
+    pub fn has_keyboard(self) -> bool { TEST_PRIMED.get() == Primed::Done }
+}
+
+/// Given windows with their app, tags, whether they are on screen and whether they are invisible.
+/// The list for an app also has the menu bar and the backdrop, which WindowServer owns.
+/// One off the screen can be a tab, minimized, or a document that was closed: that is a doubt.
+#[cfg_attr(test, allow(dead_code))]
+fn has_only_window(
+    (pid, window): (pid_t, WindowServerId),
+    windows: impl IntoIterator<Item = (pid_t, WindowServerId, SLSWindowTags, bool, bool)>,
+) -> bool {
+    let mut found = false;
+    windows.into_iter().filter(|w| w.0 == pid).all(|(_, id, tags, shown, invisible)| {
+        found |= id == window;
+        id == window || invisible || !shown && !tags.contains(SLSWindowTags::DOCUMENT)
+    }) && found
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_ONLY_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    pub(crate) static TEST_PRIMED: std::cell::Cell<Primed> = const { std::cell::Cell::new(Primed::Done) };
+    pub(crate) static TEST_KEYBOARD_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TEST_GONE_APP: std::cell::Cell<Option<pid_t>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_ACTIVE_APP: std::cell::Cell<Option<pid_t>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn allow_hide_mouse() -> Result<(), CGError> {
     let cid = main_connection();
     let property = CFString::from_str("SetsCursorInBackground");
@@ -1303,6 +1484,25 @@ mod tests {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
     use super::{SLSWindowTags, WindowServerId, is_desktop_background_on, key_window_in_z_order};
+
+    #[test]
+    fn an_app_has_an_only_window_if_nothing_else_of_it_can_be_one() {
+        let (document, panel) = (SLSWindowTags::DOCUMENT, SLSWindowTags::FLOATING);
+        let id = WindowServerId::new;
+        let only = |others: &[_]| {
+            super::has_only_window((7, id(1)), [&[(7, id(1), document, true, false)], others].concat())
+        };
+        assert!(only(&[]));
+        // The menu bar.
+        assert!(only(&[(0, id(2), SLSWindowTags::empty(), true, false)]));
+        assert!(!only(&[(7, id(2), document, true, false)]));
+        assert!(!only(&[(7, id(2), panel, true, false)]));
+        // A tab, or a minimized window.
+        assert!(!only(&[(7, id(2), document, false, false)]));
+        // What AppKit keeps ready.
+        assert!(only(&[(7, id(2), panel, false, false), (7, id(3), document, true, true)]));
+        assert!(!super::has_only_window((7, id(1)), []));
+    }
 
     #[test]
     fn desktop_psn_only_uses_registration_for_proc_not_found() {

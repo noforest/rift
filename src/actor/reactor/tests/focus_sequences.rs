@@ -8,8 +8,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use test_log::test;
 
 use super::*;
-use crate::actor::window_notify;
+use crate::actor::{input, window_notify};
 use crate::common::config::{AppWorkspaceRule, LayoutSettings, VirtualWorkspaceSettings};
+use crate::sys::window_server::Prime;
 
 const SCREEN: CGRect = CGRect {
     origin: CGPoint { x: 0., y: 0. },
@@ -101,6 +102,14 @@ struct Sim {
     landings: Vec<(usize, WindowId, bool)>,
     /// The key window as the order shows it: other apps raise their windows right behind.
     placed_key: Option<WindowId>,
+    /// The apps as they were active, latest first.
+    recent: Vec<pid_t>,
+    input: actor::Receiver<input::Request>,
+    /// What the input thread runs before a key such as Cmd+Q.
+    prime: Option<Prime>,
+    primes: usize,
+    /// Whether a tile was seen over a float, even for a moment.
+    exposed: bool,
     /// Its app acknowledges a raise but does nothing.
     stuck: Option<WindowId>,
     /// How often Rift found nothing new after 10 ms.
@@ -150,6 +159,8 @@ impl Sim {
 
     fn new() -> Sim {
         let (mut reactor, notify) = Sim::reactor();
+        let (tx, input) = actor::channel();
+        reactor.channels.input_tx = Some(tx);
         reactor.handle_event(space_state_event(vec![SCREEN], vec![Some(SpaceId::new(1))]));
         window_server::TEST_DESKTOP_FOCUS_DISPLAYS.take();
         Sim {
@@ -167,6 +178,11 @@ impl Sim {
             raised: None,
             landings: Vec::new(),
             placed_key: None,
+            recent: Vec::new(),
+            input,
+            prime: None,
+            primes: 0,
+            exposed: false,
             stuck: None,
             waits: 0,
             workspace: BTreeMap::new(),
@@ -257,6 +273,11 @@ impl Sim {
     fn reorder(&mut self) {
         let ids = self.order.iter().map(|w| w.idx.get()).collect();
         window_server::set_space_window_list_for_connection_override(Some(ids));
+        window_server::TEST_ACTIVE_APP.set(self.front);
+        let shown = self.shown();
+        self.exposed |= shown.iter().any(|&float| {
+            self.floating[&float] && self.above(float).iter().any(|w| !self.floating[w])
+        });
         self.reactor.native_focus_for_removal =
             self.order.iter().copied().find(|w| Some(w.pid) == self.front);
     }
@@ -277,6 +298,8 @@ impl Sim {
             earlier.into_iter().for_each(|landing| self.land(landing));
         }
         let previous = self.front.replace(pid);
+        self.recent.retain(|&other| other != pid);
+        self.recent.insert(0, pid);
         let main = self.main.insert(pid, window);
         self.key = Some(window);
         self.placed_key = Some(window);
@@ -354,6 +377,11 @@ impl Sim {
             if let VerifyFocus(space, authority) = request {
                 self.verify = Some((space, authority));
                 self.sample();
+            }
+        }
+        while let Ok((_, request)) = self.input.try_recv() {
+            if let input::Request::SetPrime(prime) = request {
+                self.prime = prime;
             }
         }
         let mut requests = Vec::new();
@@ -620,6 +648,54 @@ impl Sim {
         }
         self.send(WM, Event::ApplicationGloballyActivated(self.front.unwrap()));
         self.sample();
+    }
+
+    /// Make `next` active without its windows, then `current` again.
+    fn run_prime(&mut self, prime: Prime) {
+        let Prime { next, current, .. } = prime;
+        if self.front != Some(current) {
+            return;
+        }
+        self.primes += 1;
+        self.reactor.handle_loop_event(Event::Priming(prime));
+        let window = self.order.iter().copied().find(|w| w.pid == next).unwrap();
+        self.send(WM, Event::ApplicationGloballyActivated(next));
+        self.send(WM, Event::ApplicationGloballyDeactivated(current));
+        if self.rng.below(2) == 0 {
+            let (space, now) = (SpaceId::new(1), Some(Instant::now()));
+            self.send(NOTIFY, Event::WindowServerFocusChanged(window, space, now));
+            self.send(current, Event::ApplicationDeactivated(current));
+        }
+        self.send(WM, Event::ApplicationGloballyActivated(current));
+        self.send(WM, Event::ApplicationGloballyDeactivated(next));
+        self.sample();
+        self.recent.retain(|&pid| pid != next);
+        self.recent.insert(1, next);
+    }
+
+    /// Cmd+Q, or what closes the only window: the input thread acts before the app.
+    fn shortcut(&mut self) {
+        self.obey();
+        if let Some(prime) = self.prime.take() {
+            self.run_prime(prime);
+        }
+        self.reactor.handle_loop_event(Event::ShortcutInput);
+    }
+
+    /// The active app is gone: macOS activates the previous one, which raises its window.
+    fn quit(&mut self) {
+        let pid = self.front.unwrap();
+        self.recent.retain(|&other| other != pid);
+        let next = self.recent.first().and_then(|previous| self.main.get(previous)).copied();
+        let windows: Vec<_> = self.order.iter().copied().filter(|w| w.pid == pid).collect();
+        for &window in &windows {
+            self.close(window, next.filter(|_| Some(&window) == windows.last()));
+        }
+        // The last to close is not always the one with the keyboard.
+        if let Some(next) = next.filter(|_| self.front == Some(pid)) {
+            self.make_key(next, true);
+        }
+        self.send(pid, Event::ApplicationThreadTerminated(pid));
     }
 
     /// `activated` is the window of another app that macOS brings forward if its app has no other.
@@ -1536,6 +1612,195 @@ fn a_tile_in_front_when_rift_starts_goes_below_the_floats() {
             assert!(sim.above(float).into_iter().all(|w| sim.floats(w)), "salt {salt}");
         }
     }
+}
+
+/// Tile 1, floats 2 and 3, tile 4 with the keyboard, then float 5: each of its own app.
+fn float_opened_from_a_tile(salt: u32) -> Sim {
+    let mut sim = reach(salt, &TWO_AND_TWO);
+    sim.open(true, 0);
+    sim
+}
+
+fn focused(sim: &Sim) -> [Option<WindowId>; 4] {
+    let engine = &sim.reactor.layout_manager.layout_engine;
+    let float = sim.reactor.focused_float();
+    [sim.key, engine.focused_window(), sim.reactor.main_window(), float]
+}
+
+#[test]
+fn quitting_a_float_never_shows_a_tile_over_the_others() {
+    for salt in 1..40 {
+        let mut sim = float_opened_from_a_tile(salt);
+        sim.settle().unwrap();
+        // Opening it left the Cmd+Tab order alone.
+        assert_eq!(sim.primes, 0, "salt {salt}");
+        sim.shortcut();
+        let next = sim.shown()[1];
+        assert_eq!(sim.primes, 1, "salt {salt}");
+        sim.exposed = false;
+        // At any time after the key.
+        for _ in 0..sim.rng.below(8) {
+            if !sim.events.is_empty() {
+                let (_, event) = sim.events.remove(0);
+                sim.reactor.handle_loop_event(event);
+            }
+        }
+        sim.quit();
+        sim.settle().unwrap();
+        assert!(!sim.exposed, "salt {salt}");
+        assert_eq!(focused(&sim), [Some(next); 4], "salt {salt}: {:?}", sim.shown());
+    }
+    window_server::set_space_window_list_for_connection_override(None);
+}
+
+#[test]
+fn quitting_an_app_with_several_floats_goes_to_the_next_app() {
+    for salt in 1..20 {
+        let mut sim = float_opened_from_a_tile(salt);
+        sim.settle().unwrap();
+        // A second float of the same app, the last of the five.
+        let app = sim.requests.len() - 1;
+        sim.open(true, app);
+        sim.settle().unwrap();
+        let [new, sibling, next, ..] = sim.shown()[..] else { panic!() };
+        assert_eq!(new.pid, sibling.pid);
+        sim.exposed = false;
+        sim.shortcut();
+        sim.quit();
+        sim.settle().unwrap();
+        assert!(!sim.exposed, "salt {salt}");
+        assert_eq!(focused(&sim), [Some(next); 4], "salt {salt}");
+    }
+    window_server::set_space_window_list_for_connection_override(None);
+}
+
+#[test]
+fn a_prime_is_not_a_change_of_focus() {
+    for salt in 1..40 {
+        let mut sim = float_opened_from_a_tile(salt);
+        sim.reactor.handle_loop_event(Event::KeyboardInput);
+        sim.deliver().unwrap();
+        let before = (focused(&sim), sim.shown());
+        assert_eq!(before.0, [sim.key; 4]);
+        sim.asked = 0;
+        // The app asks whether to save, and stays.
+        sim.shortcut();
+        assert_eq!(sim.primes, 1);
+        while !sim.events.is_empty() {
+            let picked = sim.rng.below(sim.events.len());
+            let thread = sim.events[picked].0;
+            let first = sim.events.iter().position(|e| e.0 == thread).unwrap();
+            let (_, event) = sim.events.remove(first);
+            sim.reactor.handle_loop_event(event);
+            sim.obey();
+            assert_eq!((focused(&sim), sim.shown()), before, "salt {salt}");
+        }
+        sim.settle().unwrap();
+        sim.reactor.expire_focus(Instant::now() + Duration::from_millis(200));
+        sim.settle().unwrap();
+        assert_eq!((focused(&sim), sim.shown(), sim.asked), (before.0, before.1, 0));
+        // The right app comes next from now on.
+        assert_eq!((sim.primes, sim.prime), (1, None), "salt {salt}");
+    }
+    window_server::set_space_window_list_for_connection_override(None);
+}
+
+#[test]
+fn a_prime_only_runs_when_a_tile_would_come_forward() {
+    let floating = Layout(LayoutMode::Floating);
+    let (tile, float) = (Open(false, 0), Open(true, 0));
+    let cases: [(&str, &[Action], bool); 5] = [
+        ("float over a float", &[tile, float, float], false),
+        ("only float", &[tile, float], false),
+        ("tile", &[tile, float, float, tile], false),
+        ("floating layout", &[tile, float, floating, tile, float], false),
+        ("float after a tile", &[tile, float, tile, float], true),
+    ];
+    for (name, actions, needed) in cases {
+        let mut sim = reach(1, actions);
+        sim.obey();
+        assert_eq!(sim.prime.is_some(), needed, "{name}");
+        // Neither opening a window nor going from one to another runs any.
+        for _ in 0..4 {
+            sim.command(LayoutCommand::NextWindow);
+            sim.settle().unwrap();
+            let window = *sim.shown().last().unwrap();
+            sim.hover(window);
+            sim.settle().unwrap();
+        }
+        assert_eq!(sim.primes, 0, "{name}");
+    }
+    window_server::set_space_window_list_for_connection_override(None);
+}
+
+/// Prime for the front float, deliver the activations, and return what tells that its app was
+/// inactive, which comes another way.
+fn primed_without_deactivation(sim: &mut Sim) -> Event {
+    sim.settle().unwrap();
+    let current = sim.key.unwrap().pid;
+    sim.shortcut();
+    let deactivated = |event: &Event| {
+        matches!(event, Event::ApplicationGloballyDeactivated(pid) if *pid == current)
+    };
+    let at = sim.events.iter().position(|(_, event)| deactivated(event)).unwrap();
+    let (_, late) = sim.events.remove(at);
+    sim.deliver().unwrap();
+    late
+}
+
+#[test]
+fn a_late_deactivation_does_not_leave_the_active_app_without_focus() {
+    let mut sim = float_opened_from_a_tile(1);
+    let late = primed_without_deactivation(&mut sim);
+    let current = sim.key.unwrap().pid;
+    let before = focused(&sim);
+    sim.reactor.expire_focus(Instant::now() + Duration::from_millis(200));
+    sim.reactor.handle_loop_event(late);
+    sim.settle().unwrap();
+    assert_eq!(focused(&sim), before);
+    // A real one still counts.
+    window_server::TEST_ACTIVE_APP.set(Some(FIRST_PID - 1));
+    sim.reactor.handle_loop_event(Event::ApplicationGloballyDeactivated(current));
+    assert_eq!(sim.reactor.main_window(), None);
+    window_server::set_space_window_list_for_connection_override(None);
+}
+
+#[test]
+fn what_a_prime_held_counts_once_another_app_is_active() {
+    for active in [true, false] {
+        let mut sim = float_opened_from_a_tile(1);
+        let event = primed_without_deactivation(&mut sim);
+        let before = sim.reactor.main_window();
+        if !active {
+            window_server::TEST_ACTIVE_APP.set(Some(FIRST_PID - 1));
+        }
+        sim.reactor.handle_loop_event(event);
+        assert_eq!(sim.reactor.main_window(), before);
+        sim.reactor.expire_focus(Instant::now() + Duration::from_millis(200));
+        assert_eq!(sim.reactor.main_window(), before.filter(|_| active));
+    }
+    window_server::set_space_window_list_for_connection_override(None);
+}
+
+#[test]
+fn a_prime_passes_over_apps_without_a_dock_icon_and_asks_once_for_each() {
+    use super::super::main_window::{TEST_DOCK_ICON_QUERIES, TEST_NO_DOCK_ICON};
+    let mut sim = float_opened_from_a_tile(1);
+    sim.settle().unwrap();
+    let [_, next, other, ..] = sim.shown()[..] else { panic!() };
+    assert_eq!(sim.prime.unwrap().next, next.pid);
+    assert!(TEST_DOCK_ICON_QUERIES.get() <= sim.requests.len());
+    // Nothing changed: no need to read the order again.
+    let queries = window_server::window_order_query_count();
+    sim.reactor.update_prime();
+    assert_eq!(window_server::window_order_query_count(), queries);
+
+    TEST_NO_DOCK_ICON.set(Some(next.pid));
+    let mut sim = float_opened_from_a_tile(1);
+    sim.settle().unwrap();
+    TEST_NO_DOCK_ICON.set(None);
+    assert_eq!(sim.prime.unwrap().next, other.pid);
+    window_server::set_space_window_list_for_connection_override(None);
 }
 
 /// Bring tile 4, or a float, to the front of the floating layout, then tile the workspace again.

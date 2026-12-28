@@ -14,6 +14,7 @@ mod main_window;
 mod managers;
 mod native_tabs;
 mod parking_occluders;
+mod prime;
 mod query;
 mod replay;
 pub mod transaction_manager;
@@ -330,6 +331,9 @@ pub enum Event {
     KeyboardInput,
     /// The same with Command held: a shortcut, not typing.
     ShortcutInput,
+    /// The activations that follow are not a change of focus.
+    #[serde(skip)]
+    Priming(window_server::Prime),
     /// A hover resolved by the reactor from the latest input position.
     MouseMoved(WindowServerId),
     /// A hover over desktop or empty background resolved from the latest input position.
@@ -1469,6 +1473,7 @@ impl Reactor {
             return;
         }
         self.expire_focus(Instant::now());
+        let Some(event) = self.absorb_prime(event) else { return };
         // Dropping something on a window raises it on release, however long the press.
         if matches!(event, Event::MouseUp(_)) {
             self.expect_input_raise();
@@ -2807,7 +2812,8 @@ impl Reactor {
                 let target = server
                     .map_or_else(|| self.main_window(), |id| self.windows.tracked_window_id(id));
                 if let Some(window) = target {
-                    self.request_close_window(window.pid, server);
+                    let prime = self.focus.prime.filter(|_| self.main_window() == target);
+                    self.request_close_window(window.pid, server, prime);
                 } else {
                     warn!(?server, "Close target not found");
                 }
@@ -6567,10 +6573,15 @@ impl Reactor {
         self.raw_command_space().is_some_and(|space| !self.is_fullscreen_space(space))
     }
 
-    fn request_close_window(&mut self, pid: pid_t, window_server_id: Option<WindowServerId>) {
+    fn request_close_window(
+        &mut self,
+        pid: pid_t,
+        window_server_id: Option<WindowServerId>,
+        prime: Option<window_server::Prime>,
+    ) {
         self.focus_input();
         if let Some(app) = self.apps.get(&pid) {
-            if let Err(err) = app.handle.send(Request::CloseWindow(window_server_id)) {
+            if let Err(err) = app.handle.send(Request::CloseWindow(window_server_id, prime)) {
                 warn!(
                     pid,
                     ?window_server_id,

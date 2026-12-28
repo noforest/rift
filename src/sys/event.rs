@@ -118,6 +118,24 @@ pub fn post_command_w(pid: crate::sys::app::pid_t) -> bool {
     true
 }
 
+/// The character typed with Command alone, whatever the keyboard layout.
+pub fn command_character(event: &CGEvent) -> Option<char> {
+    let flags = CGEvent::flags(Some(event));
+    let others = CGEventFlags::MaskShift
+        | CGEventFlags::MaskControl
+        | CGEventFlags::MaskAlternate
+        | CGEventFlags::MaskSecondaryFn;
+    if !flags.contains(CGEventFlags::MaskCommand) || flags.intersects(others) {
+        return None;
+    }
+    let (mut length, mut text) = (0, [0u16; 4]);
+    unsafe {
+        CGEvent::keyboard_get_unicode_string(Some(event), 4, &mut length, text.as_mut_ptr());
+    }
+    let key = char::from_u32(text[0].into()).filter(|_| length == 1)?;
+    Some(key.to_ascii_lowercase())
+}
+
 pub fn is_rift_synthetic_event(event: &CGEvent) -> bool {
     CGEvent::integer_value_field(Some(event), CGEventField::EventSourceUserData)
         == RIFT_SYNTHETIC_EVENT_MARKER

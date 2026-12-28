@@ -9910,14 +9910,13 @@ fn stale_menu_open_state_is_cleared_when_other_app_activates() {
     assert_eq!(reactor.menu_state, MenuState::Open(1));
 
     reactor.handle_event(Event::ApplicationGloballyActivated(2));
-    let enable = input_rx
-        .try_recv()
-        .expect("activation of another app should clear stale menu state")
-        .1;
-    assert!(matches!(
-        enable,
-        crate::actor::input::Request::SetFocusFollowsMouseEnabled(true)
-    ));
+    let enabled = std::iter::from_fn(|| input_rx.try_recv().ok()).any(|(_, request)| {
+        matches!(
+            request,
+            crate::actor::input::Request::SetFocusFollowsMouseEnabled(true)
+        )
+    });
+    assert!(enabled, "activation of another app should clear stale menu state");
     assert_eq!(reactor.menu_state, MenuState::Closed);
 }
 

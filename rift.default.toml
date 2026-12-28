@@ -544,6 +544,9 @@ comb1 = "Alt + Shift"
 # - move_workspace_to_display = { selector = "left"|"right"|"up"|"down"|N|"<display_uuid>", wrap_around = true|false }
 #   (window_id is optional for move_window_to_display; wrap_around defaults to false)
 # - close_window / close_window = { window_server_id = 123 } (optional window id)
+# - prepare_close_window (put it before an exec that closes the focused window. If its app may quit
+#   with it, macOS then goes to the next floating window, not to a tile that would cover the others)
+#   "Alt + W" = ["prepare_close_window", { exec = ["cmd", "arg1", "..."] }]
 # - focus_window = { window_id = 123, window_server_id = 456 }
 # - show_mission_control_all / dismiss_mission_control (this is rift's own mission control, not macOS's)
 

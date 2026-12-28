@@ -708,6 +708,29 @@ fn binding_mode_config_rejects_bad_targets_reserved_default_and_bad_hotkeys() {
 }
 
 #[test]
+fn a_binding_can_prepare_to_close_the_window_before_its_program() {
+    use crate::actor::wm_controller::{ExecCmd, WmCmd};
+
+    let text = r#"
+[settings]
+[keys]
+"Alt + W" = ["prepare_close_window", { exec = ["/usr/bin/osascript", "-e", """
+tell application "System Events"
+  "quoted"
+end tell
+"""] }]
+"#;
+    let script = "tell application \"System Events\"\n  \"quoted\"\nend tell\n";
+    let program = ["/usr/bin/osascript", "-e", script].map(String::from).to_vec();
+    let expected = WmCommand::Sequence(vec![
+        WmCommand::Wm(WmCmd::PrepareCloseWindow),
+        WmCommand::Wm(WmCmd::Exec(ExecCmd::Array(program))),
+    ]);
+    let config = Config::parse_validated(text).unwrap();
+    assert_eq!(config.binding_mode_specs[0].1, [("Alt + W".to_string(), expected)]);
+}
+
+#[test]
 fn command_arrays_parse_save_and_follow_keymap_renames() {
     use crate::actor::wm_controller::WmCmd;
 

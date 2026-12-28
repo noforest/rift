@@ -9,6 +9,10 @@ use crate::sys::screen::SpaceId;
 pub(crate) struct MainWindowTracker {
     apps: HashMap<pid_t, AppState>,
     global_frontmost: Option<pid_t>,
+    /// The apps that macOS can activate once the active one is gone, latest first.
+    recent: Vec<pid_t>,
+    /// Whether each app has a Dock icon: macOS passes over the others.
+    regular: HashMap<pid_t, bool>,
     pub(super) frontmost_since: Option<Instant>,
     window_server_focus: Option<WindowId>,
     window_server_focus_authoritative: bool,
@@ -28,6 +32,25 @@ struct AppState {
     previous_main_window: Option<WindowId>,
 }
 
+#[cfg(not(test))]
+fn has_dock_icon(pid: pid_t) -> bool {
+    use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .is_none_or(|app| app.activationPolicy() == NSApplicationActivationPolicy::Regular)
+}
+
+#[cfg(test)]
+fn has_dock_icon(pid: pid_t) -> bool {
+    TEST_DOCK_ICON_QUERIES.set(TEST_DOCK_ICON_QUERIES.get() + 1);
+    TEST_NO_DOCK_ICON.get() != Some(pid)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_NO_DOCK_ICON: std::cell::Cell<Option<pid_t>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_DOCK_ICON_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl MainWindowTracker {
     #[must_use]
     pub fn handle_event(&mut self, event: &Event) -> Option<WindowId> {
@@ -45,9 +68,15 @@ impl MainWindowTracker {
             }
             &Event::ApplicationThreadTerminated(pid) => {
                 self.apps.remove(&pid);
+                self.forget_app(pid);
                 if self.window_server_focus.is_some_and(|wid| wid.pid == pid) {
                     self.window_server_focus = None;
                 }
+                return None;
+            }
+            // Also comes for apps that Rift does not follow.
+            &Event::ApplicationTerminated(pid) => {
+                self.forget_app(pid);
                 return None;
             }
             &Event::ApplicationActivated(pid, quiet) => {
@@ -66,6 +95,10 @@ impl MainWindowTracker {
                     self.frontmost_since = Some(Instant::now());
                 }
                 self.global_frontmost = Some(pid);
+                if self.is_regular(pid) {
+                    self.recent.retain(|&other| other != pid);
+                    self.recent.insert(0, pid);
+                }
                 let Some(app) = self.apps.get_mut(&pid) else {
                     return None;
                 };
@@ -232,6 +265,27 @@ impl MainWindowTracker {
     pub fn is_globally_frontmost(&self, pid: pid_t) -> bool { self.global_frontmost == Some(pid) }
 
     pub fn global_frontmost(&self) -> Option<pid_t> { self.global_frontmost }
+
+    pub(super) fn is_regular(&mut self, pid: pid_t) -> bool {
+        // shortcut: read once, when an app that gets its Dock icon later matters, read it again.
+        *self.regular.entry(pid).or_insert_with(|| has_dock_icon(pid))
+    }
+
+    fn forget_app(&mut self, pid: pid_t) {
+        self.recent.retain(|&other| other != pid);
+        self.regular.remove(&pid);
+    }
+
+    /// The app that macOS would activate if the active one went away.
+    pub(super) fn previous_app(&self) -> Option<pid_t> {
+        self.recent.iter().copied().find(|&pid| Some(pid) != self.global_frontmost)
+    }
+
+    pub(super) fn note_previous_app(&mut self, pid: pid_t) {
+        self.recent.retain(|&other| other != pid);
+        let at = self.recent.iter().position(|&other| Some(other) != self.global_frontmost);
+        self.recent.insert(at.unwrap_or(self.recent.len()), pid);
+    }
 
     pub fn app_main_window(&self, pid: pid_t) -> Option<WindowId> {
         self.apps.get(&pid)?.main_window

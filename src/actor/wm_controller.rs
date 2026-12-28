@@ -158,6 +158,8 @@ pub enum WmCmd {
     DismissMissionControl,
     #[command(group = 0, order = 11)]
     CloseWindow,
+    #[command(group = 0, label = "Prepare to close window", order = 12)]
+    PrepareCloseWindow,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -535,6 +537,8 @@ impl WmController {
                     reactor::ReactorCommand::CloseWindow { window_server_id: None },
                 )));
             }
+            // Only means something before a key's other commands: the input thread runs it.
+            Command(Wm(PrepareCloseWindow)) => {}
             Command(Wm(Exec(cmd))) => {
                 self.exec_cmd(cmd);
             }

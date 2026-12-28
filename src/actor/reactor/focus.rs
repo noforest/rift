@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use objc2_core_foundation::{CGPoint, CGRect};
 use tracing::{info, trace};
 
+use super::prime::{PrimeInputs, Priming};
 use super::{Changes, Event, LayoutEvent, MenuState, Reactor, RefocusState};
 use crate::actor::app::{Quiet, Request, WindowId};
 use crate::actor::window_notify;
@@ -18,7 +19,7 @@ use crate::sys::app::pid_t;
 use crate::sys::event::{MouseState, double_click_interval, get_mouse_state};
 use crate::sys::geometry::CGRectExt;
 use crate::sys::screen::SpaceId;
-use crate::sys::window_server::{self, WindowServerId};
+use crate::sys::window_server::{self, Prime, WindowServerId};
 
 const QUEUED: u8 = 0;
 const ISSUED: u8 = 1;
@@ -193,6 +194,11 @@ pub(super) struct FocusState {
     pub(super) repairs: HashMap<(WindowId, WindowId), (u8, Instant)>,
     /// The float activated to bring the others back, and the window that gets the keyboard next.
     pub(super) borrowed: Option<(WindowId, WindowId)>,
+    pub(super) priming: Option<Priming>,
+    /// What the input thread was told to run before a key that can make the active app go.
+    pub(super) prime: Option<Prime>,
+    /// What the prime was last computed for, None if the order may have changed since.
+    pub(super) prime_inputs: Option<PrimeInputs>,
     double_click: Duration,
     /// Whether the left button was released since the last press, which macOS can tell late.
     pub(super) released: bool,
@@ -251,6 +257,17 @@ impl FocusState {
         }
     }
 
+    /// When the last click, typing or raise is over, if it is not yet.
+    pub(super) fn busy_until(&self, now: Instant) -> Option<Instant> {
+        let busy = [
+            (self.input_at, self.double_click),
+            (self.typing_at, TYPING_PAUSE),
+            (self.raised_at, ORDER_LAG),
+        ];
+        let until = busy.into_iter().filter_map(|(at, hold)| Some(at? + hold)).max();
+        until.filter(|&until| now < until)
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         self.latest
             .iter()
@@ -259,6 +276,7 @@ impl FocusState {
             .chain(self.stack_check())
             .chain(self.recheck_at)
             .chain(self.unsettled_at)
+            .chain(self.priming.iter().map(|priming| priming.until))
             .min()
     }
 
@@ -515,6 +533,7 @@ impl Reactor {
 
     /// Have the order checked if `window` is a tile that is shown.
     pub(super) fn note_reordered(&mut self, window: WindowServerId) {
+        self.focus.prime_inputs = None;
         self.focus.check_order |= self.windows.tracked_window_id(window).is_some_and(|window| {
             !self.layout_manager.layout_engine.is_window_floating(window)
                 && self
@@ -724,7 +743,7 @@ impl Reactor {
         self.advance_stacking(generation, false);
     }
 
-    fn blocks_stacking(&self, space: SpaceId) -> bool {
+    pub(super) fn blocks_stacking(&self, space: SpaceId) -> bool {
         self.focus.pending().is_some()
             || self.focus.stacking.is_some()
             || !matches!(self.menu_state, MenuState::Closed)
@@ -737,8 +756,13 @@ impl Reactor {
                 .any(|(&id, t)| t.visible && t.space == space && self.is_unmanaged_transient(id))
     }
 
-    /// Put any tile that came over a float back below the floats, whatever brought it there.
     pub(super) fn keep_tiles_below_floats(&mut self, now: Instant) {
+        self.put_tiles_below_floats(now);
+        self.update_prime();
+    }
+
+    /// Put any tile that came over a float back below the floats, whatever brought it there.
+    fn put_tiles_below_floats(&mut self, now: Instant) {
         self.step_stacking(now);
         // Each repair moves the keyboard, which would disturb a click or a text selection.
         if !self.focus.check_order
@@ -814,13 +838,7 @@ impl Reactor {
             return;
         }
         // Moving the keyboard would break a double click or take a key from its window.
-        let quiet = [
-            (self.focus.input_at, self.focus.double_click),
-            (self.focus.typing_at, TYPING_PAUSE),
-            (self.focus.raised_at, ORDER_LAG),
-        ];
-        let quiet = quiet.into_iter().filter_map(|(at, hold)| Some(at? + hold)).max();
-        if let Some(until) = quiet.filter(|&until| now < until) {
+        if let Some(until) = self.focus.busy_until(now) {
             self.focus.recheck_at = Some(until);
             return;
         }
@@ -1093,6 +1111,9 @@ impl Reactor {
     }
 
     pub(super) fn expire_focus(&mut self, now: Instant) {
+        if self.focus.priming.as_ref().is_some_and(|priming| now >= priming.until) {
+            self.expire_prime();
+        }
         if self
             .focus
             .latest

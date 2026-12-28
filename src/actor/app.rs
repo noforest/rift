@@ -638,7 +638,7 @@ pub enum Request {
     /// Carbon supplies the activation edge, while the app thread resolves the
     /// focused/main window and the quiet marker before notifying the reactor.
     ApplicationGloballyActivated(pid_t),
-    CloseWindow(Option<WindowServerId>),
+    CloseWindow(Option<WindowServerId>, Option<window_server::Prime>),
 
     SetWindowFrames(
         Vec<(WindowId, CGRect)>,
@@ -1796,7 +1796,10 @@ impl State {
             Request::Terminate => {
                 return Ok(true);
             }
-            Request::CloseWindow(window_server_id) => {
+            Request::CloseWindow(window_server_id, prime) => {
+                if let Some(prime) = prime.filter(|prime| prime.is_only_window()) {
+                    prime.run(|| self.send_event(Event::Priming(prime)));
+                }
                 if let Some(wsid) = window_server_id
                     && let Err(err) = window_server::make_key_window(self.pid, wsid)
                 {
