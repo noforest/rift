@@ -57,6 +57,12 @@ pub struct ProcessSerialNumber {
 }
 
 impl ProcessSerialNumber {
+    pub(super) fn pid(&self) -> Option<pid_t> {
+        let mut pid = 0;
+        cg_ok(unsafe { GetProcessPID(self, &mut pid) }).ok()?;
+        (pid > 0).then_some(pid)
+    }
+
     pub(super) fn for_pid(pid: pid_t) -> Result<Self, CGError> {
         let mut psn = ProcessSerialNumber::default();
         cg_ok(unsafe { GetProcessForPID(pid, &mut psn) })?;
@@ -68,6 +74,7 @@ impl ProcessSerialNumber {
 unsafe extern "C" {
     // Deprecated in macOS 10.9.
     fn GetProcessForPID(pid: pid_t, psn: *mut ProcessSerialNumber) -> CGError;
+    fn GetProcessPID(psn: *const ProcessSerialNumber, pid: *mut pid_t) -> CGError;
 
     // Deprecated in macOS 10.9.
     fn GetProcessInformation(psn: *const ProcessSerialNumber, info: *mut ProcessInfoRec)

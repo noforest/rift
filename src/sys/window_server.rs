@@ -1294,6 +1294,9 @@ fn front_process() -> Option<ProcessSerialNumber> {
     Some(front)
 }
 
+/// The active app right now.
+pub fn front_pid() -> Option<pid_t> { front_process()?.pid() }
+
 /// Whether `pid` is the active app right now. None if macOS does not tell.
 #[cfg(not(test))]
 pub fn is_active_app(pid: pid_t) -> Option<bool> {

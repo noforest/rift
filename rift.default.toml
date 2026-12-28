@@ -537,16 +537,19 @@ comb1 = "Alt + Shift"
 # - resize_window_grow = "horizontal"|"vertical"|"smart"
 # - resize_window_shrink = "horizontal"|"vertical"|"smart"
 # - resize_window_by = { amount = 0.05 }
-# - exec = "command" | exec = ["cmd", "arg1", "..."]
+# - exec = "command" | exec = ["cmd", "arg1", "..."] (the program does not get Rift's permissions)
 # - focus_display = "left"|"right"|"up"|"down"|N|"<display_uuid>"
 # - move_mouse_to_display = "left"|"right"|"up"|"down"|N|"<display_uuid>"
 # - move_window_to_display = { selector = "left"|"right"|"up"|"down"|N|"<display_uuid>", window_id = 123 }
 # - move_workspace_to_display = { selector = "left"|"right"|"up"|"down"|N|"<display_uuid>", wrap_around = true|false }
 #   (window_id is optional for move_window_to_display; wrap_around defaults to false)
 # - close_window / close_window = { window_server_id = 123 } (optional window id)
-# - prepare_close_window (put it before an exec that closes the focused window. If its app may quit
+# - press_close_button = ["<bundle id>"] (the window's button, not Cmd+W. The apps listed lose all their
+#   tabs, not only the current one. [] for none)
+# - open_spotlight (Cmd+Space)
+# - prepare_close_window (put it before a command that closes the focused window. If its app may quit
 #   with it, macOS then goes to the next floating window, not to a tile that would cover the others)
-#   "Alt + W" = ["prepare_close_window", { exec = ["cmd", "arg1", "..."] }]
+#   "Alt + W" = ["prepare_close_window", { press_close_button = [] }]
 # - focus_window = { window_id = 123, window_server_id = 456 }
 # - show_mission_control_all / dismiss_mission_control (this is rift's own mission control, not macOS's)
 

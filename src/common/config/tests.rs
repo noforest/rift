@@ -731,6 +731,26 @@ end tell
 }
 
 #[test]
+fn a_binding_can_press_the_close_button_or_open_spotlight() {
+    use crate::actor::wm_controller::WmCmd;
+
+    let text = r#"
+[settings]
+[keys]
+"Alt + C" = ["prepare_close_window", { press_close_button = ["org.app"] }]
+"Alt + P" = "open_spotlight"
+"#;
+    let config = Config::parse_validated(text).unwrap();
+    let close = WmCommand::Sequence(vec![
+        WmCommand::Wm(WmCmd::PrepareCloseWindow),
+        WmCommand::Wm(WmCmd::PressCloseButton(vec!["org.app".into()])),
+    ]);
+    let keys = &config.binding_mode_specs[0].1;
+    assert!(keys.contains(&("Alt + C".to_string(), close)));
+    assert!(keys.contains(&("Alt + P".to_string(), WmCommand::Wm(WmCmd::OpenSpotlight))));
+}
+
+#[test]
 fn command_arrays_parse_save_and_follow_keymap_renames() {
     use crate::actor::wm_controller::WmCmd;
 

@@ -323,13 +323,25 @@ impl AXUIElement {
 
     pub fn children(&self) -> Result<Vec<AXUIElement>> { self.elements_attribute("AXChildren") }
 
-    pub fn has_native_tabs(&self) -> bool {
-        self.children().is_ok_and(|children| {
-            children.into_iter().any(|child| {
-                child.role().is_ok_and(|role| role == "AXTabGroup")
-                    && child.elements_attribute("AXTabs").is_ok_and(|tabs| tabs.len() > 1)
-            })
-        })
+    pub fn has_native_tabs(&self) -> bool { self.native_tabs() > 1 }
+
+    /// How many native tabs this window has, 0 without a tab bar.
+    pub fn native_tabs(&self) -> usize {
+        let groups = self.children().unwrap_or_default().into_iter();
+        groups
+            .filter(|child| child.role().is_ok_and(|role| role == "AXTabGroup"))
+            .map(|child| child.elements_attribute("AXTabs").map_or(0, |tabs| tabs.len()))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn press_close_button(&self) -> Result<()> {
+        let button = self.copy_required_attribute("AXCloseButton")?;
+        let button = self.downcast::<RawAXUIElement>(button)?;
+        match unsafe { button.perform_action(&CFString::from_static_str("AXPress")) } {
+            AXError::Success => Ok(()),
+            error => Err(Error::Ax(error)),
+        }
     }
 
     pub fn parent(&self) -> Result<Option<AXUIElement>> {

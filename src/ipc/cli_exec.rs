@@ -235,6 +235,11 @@ pub(crate) fn execute_serialized_cli_subscription(
         return Err(std::io::Error::from_raw_os_error(rc_init));
     }
 
+    if let Err(error) = crate::sys::spawn::disclaim(&mut attr) {
+        let _ = unsafe { posix_spawnattr_destroy(&mut attr) };
+        return Err(error);
+    }
+
     let mut flags: i16 = 0;
     flags |= POSIX_SPAWN_CLOEXEC_DEFAULT as i16; // close-on-exec default
     flags |= POSIX_SPAWN_SETPGROUP as i16; // child in its own process group

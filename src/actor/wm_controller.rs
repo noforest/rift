@@ -20,6 +20,8 @@ use tracing::{debug, error, info, instrument, warn};
 
 use crate::common::config::WorkspaceSelector;
 use crate::sys::app::{ApplicationObservation, LaunchProperty, NSRunningApplicationExt, pid_t};
+use crate::sys::axuielement::AXUIElement;
+use crate::sys::window_server;
 
 pub type Sender = actor::Sender<WmEvent>;
 
@@ -160,6 +162,15 @@ pub enum WmCmd {
     CloseWindow,
     #[command(group = 0, label = "Prepare to close window", order = 12)]
     PrepareCloseWindow,
+    #[command(
+        group = 0,
+        label = "Press close button",
+        order = 13,
+        sample = "Self::PressCloseButton(Vec::new())"
+    )]
+    PressCloseButton(Vec<String>),
+    #[command(order = 47)]
+    OpenSpotlight,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -542,6 +553,22 @@ impl WmController {
             }
             // Only means something before a key's other commands: the input thread runs it.
             Command(Wm(PrepareCloseWindow)) => {}
+            Command(Wm(PressCloseButton(all_tabs))) => {
+                // Now: the window in front can change before the thread runs.
+                let front = window_server::front_pid();
+                std::thread::spawn(move || {
+                    if let Some(pid) = front
+                        && let Err(error) = press_close_button(pid, &all_tabs)
+                    {
+                        error!(pid, "Could not press the close button: {error}");
+                    }
+                });
+            }
+            Command(Wm(OpenSpotlight)) => {
+                if !crate::sys::event::post_command_space() {
+                    error!("Could not send Command-Space");
+                }
+            }
             Command(Wm(Exec(cmd))) => {
                 self.exec_cmd(cmd);
             }
@@ -726,7 +753,7 @@ impl WmController {
                 error!("Empty argument list passed to exec");
                 return;
             };
-            let output = std::process::Command::new(cmd).args(args).output();
+            let output = crate::sys::spawn::output(cmd, args);
             let output = match output {
                 Ok(o) => o,
                 Err(e) => {
@@ -744,6 +771,22 @@ impl WmController {
             }
         });
     }
+}
+
+/// The button only closes the current tab: an app of `all_tabs` loses its window whole.
+fn press_close_button(pid: pid_t, all_tabs: &[String]) -> crate::sys::axuielement::Result<()> {
+    let app = AXUIElement::application(pid);
+    let whole = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .and_then(|app| app.bundleIdentifier())
+        .is_some_and(|id| all_tabs.contains(&id.to_string()));
+    let tabs = if whole { app.focused_window()?.native_tabs().max(1) } else { 1 };
+    for tab in 0..tabs {
+        if tab > 0 {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        app.focused_window()?.press_close_button()?;
+    }
+    Ok(())
 }
 
 impl ExecCmd {

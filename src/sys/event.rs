@@ -5,8 +5,8 @@ use objc2_app_kit::NSEvent;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGDisplayHideCursor, CGDisplayShowCursor, CGError,
-    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGMouseButton,
-    kCGNullDirectDisplay,
+    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
+    CGMouseButton,    kCGNullDirectDisplay,
 };
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +27,7 @@ pub enum MouseState {
 
 const RIFT_SYNTHETIC_EVENT_MARKER: i64 = 0x5249_4654;
 const KEYCODE_W: u16 = 0x0d;
+const KEYCODE_SPACE: u16 = 0x31;
 
 impl From<MouseState> for u8 {
     fn from(state: MouseState) -> u8 { state as u8 }
@@ -114,6 +115,19 @@ pub fn post_command_w(pid: crate::sys::app::pid_t) -> bool {
             RIFT_SYNTHETIC_EVENT_MARKER,
         );
         CGEvent::post_to_pid(pid, Some(event));
+    }
+    true
+}
+
+/// Press Command-Space, Spotlight's shortcut. The flags are set: a modifier still held is left out.
+pub fn post_command_space() -> bool {
+    let keys = [true, false].map(|down| CGEvent::new_keyboard_event(None, KEYCODE_SPACE, down));
+    let [Some(down), Some(up)] = keys else {
+        return false;
+    };
+    for event in [down, up] {
+        CGEvent::set_flags(Some(&event), CGEventFlags::MaskCommand);
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
     }
     true
 }

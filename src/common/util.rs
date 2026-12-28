@@ -66,11 +66,10 @@ pub fn execute_startup_commands(commands: &[String]) {
             error!("Empty startup command at index {}", i);
             continue;
         };
-        let mut process = std::process::Command::new(cmd);
-        process.args(args);
+        let (cmd, args) = (cmd.clone(), args.to_vec());
         let command_str = command.clone();
 
-        std::thread::spawn(move || match process.output() {
+        std::thread::spawn(move || match crate::sys::spawn::output(&cmd, &args) {
             Ok(output) => {
                 if output.status.success() {
                     trace!("Startup command completed successfully: {}", command_str);
