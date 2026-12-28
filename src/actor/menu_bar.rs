@@ -1,5 +1,5 @@
+use std::os::fd::AsFd;
 use std::path::Path;
-use std::process::Child;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use crate::common::config::{Config, ConfigCommand};
 use crate::layout_engine::LayoutCommand;
 use crate::sys::dispatch::{ProcessExitWatch, on_proc_exit};
 use crate::sys::screen::SpaceId;
+use crate::sys::spawn::{Child, spawn};
 use crate::sys::timer::Timer;
 use crate::ui::menu_bar::{MenuAction, MenuIcon};
 use crate::{actor, common};
@@ -234,7 +235,7 @@ impl Menu {
             let mut child = settings.child.lock();
             if let Ok(None) = child.try_wait() {
                 // A child still starting has no application yet; it activates itself when ready.
-                let pid = child.id() as i32;
+                let pid = child.id();
                 drop(child);
                 if let Some(app) =
                     NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
@@ -247,20 +248,18 @@ impl Menu {
         self.settings = None;
         let timing = crate::ui::settings::timing::start();
         let child = std::env::current_exe().and_then(|exe| {
-            let mut command = std::process::Command::new(exe);
-            if timing.is_some() {
-                command.env(
-                    "RIFT_SETTINGS_SPAWN_TIME_NS",
-                    crate::ui::settings::timing::spawn_time_ns().to_string(),
-                );
-            }
-            command.arg("--settings").arg("--config").arg(&self.config_path).spawn()
+            let time = crate::ui::settings::timing::spawn_time_ns().to_string();
+            let env = timing.is_some().then_some(("RIFT_SETTINGS_SPAWN_TIME_NS", time.as_str()));
+            let config = self.config_path.as_os_str();
+            let argv = [exe.as_os_str(), "--settings".as_ref(), "--config".as_ref(), config];
+            let (stdin, stdout, stderr) = (std::io::stdin(), std::io::stdout(), std::io::stderr());
+            spawn(&argv, env, [stdin.as_fd(), stdout.as_fd(), stderr.as_fd()], false)
         });
         crate::ui::settings::timing::finish(timing, "parent process spawn");
         match child {
             Ok(child) => {
                 // Reap on exit so a closed Settings leaves no zombie behind.
-                let pid = child.id() as i32;
+                let pid = child.id();
                 let child = Arc::new(Mutex::new(child));
                 let reaped = child.clone();
                 let exit_watch = on_proc_exit(pid, move || {

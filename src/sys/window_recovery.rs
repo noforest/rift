@@ -1,7 +1,6 @@
 //! Recover parked windows after the daemon exits, including crashes and SIGKILL.
-use std::io::{self, Read, Write};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::io::{self, PipeWriter, Read, Write, pipe};
+use std::os::fd::AsFd;
 
 use objc2::MainThreadMarker;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -10,28 +9,30 @@ use super::app::running_apps;
 use super::axuielement::{AX_WINDOW_ROLE, AXUIElement};
 use super::enhanced_ui::EnhancedUi;
 use super::screen::ScreenCache;
+use super::spawn::{Child, spawn};
 use crate::model::hidden_window_placement::HiddenWindowPlacement;
 
 /// Install recovery before any actor can park a window. A separate process is
 /// necessary: neither destructors nor signal handlers run after SIGKILL.
-pub fn start() -> io::Result<Child> {
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg("--recover-windows")
-        .arg(std::process::id().to_string())
-        // Terminal signals must reach the daemon without killing its recovery child.
-        .process_group(0)
-        // The daemon keeps this pipe open for its lifetime. EOF also works if
-        // it dies before the helper has finished starting.
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut ready = [0];
-    if let Err(error) = child.stdout.take().unwrap().read_exact(&mut ready) {
+pub fn start() -> io::Result<(Child, PipeWriter)> {
+    let exe = std::env::current_exe()?;
+    let pid = std::process::id().to_string();
+    let argv = [exe.as_os_str(), "--recover-windows".as_ref(), pid.as_ref()];
+    // The daemon keeps this pipe open for its lifetime. EOF also works if
+    // it dies before the helper has finished starting.
+    let (stdin, daemon) = pipe()?;
+    let (mut ready, stdout) = pipe()?;
+    let stderr = io::stderr();
+    let files = [stdin.as_fd(), stdout.as_fd(), stderr.as_fd()];
+    // Terminal signals must reach the daemon without killing its recovery child.
+    let mut child = spawn(&argv, None, files, true)?;
+    drop((stdin, stdout));
+    if let Err(error) = ready.read_exact(&mut [0]) {
         let _ = child.kill();
         let _ = child.wait();
         return Err(error);
     }
-    Ok(child)
+    Ok((child, daemon))
 }
 
 pub fn run(_pid: i32) -> io::Result<()> {
