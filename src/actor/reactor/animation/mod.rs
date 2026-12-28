@@ -13,7 +13,7 @@ pub use transition::Animation;
 pub use viewport::CameraAnimation;
 pub(super) use viewport::{ViewportHandle, scrolling_bounds};
 
-use super::managers::ScrollingDisplayBounds;
+use super::managers::{HeldParks, ScrollingDisplayBounds};
 use super::{Presentation, TransactionId};
 use crate::actor::app::{AppThreadHandle, FrameMode, FrameSource, Request, WindowId, pid_t};
 use crate::actor::reactor::Reactor;
@@ -767,7 +767,7 @@ impl AnimationManager {
         let switching = presentation == Presentation::WorkspaceSwitch;
         let held_parks = &mut reactor.workspace_switch_manager.held_parks;
         if switching {
-            held_parks.entry(space).or_default();
+            held_parks.entry(space).or_default().returning = false;
         }
         // Outside a switch too: an old window that moves during the hold is parked again.
         let mut held = held_parks.get_mut(&space);
@@ -850,6 +850,8 @@ impl AnimationManager {
                             reactor.window_tx_store.insert_position(wsid, txid, frame);
                         }
                         if let Some(held) = held.as_mut().filter(|_| switching && !park) {
+                            held.returning |= window_server::get_window_frame(wsid)
+                                .is_some_and(|current| is_in_place(current, frame));
                             held.reveals.push((wsid, frame, None));
                         }
                     }
@@ -869,8 +871,9 @@ impl AnimationManager {
         }
         if let Some(held) = held {
             if switching {
-                // Only for an app that never answers: some apply a move 200 ms late (#659).
-                held.deadline = Some(Instant::now() + Duration::from_millis(300));
+                // Only for an app that never answers, as AX gives up after 1 s: one that was idle
+                // for minutes can take 400 ms, and nothing else would be on screen until then.
+                held.deadline = Some(Instant::now() + Duration::from_secs(1));
             }
             reactor.release_parks(Instant::now());
         }
@@ -880,12 +883,13 @@ impl AnimationManager {
 }
 
 impl Reactor {
-    /// Sends the held parks once every reveal has stayed in place for `REVEAL_SETTLE` or is
-    /// over (failed, gone or parked again), or the deadline has passed. A park superseded by
-    /// a later write of its window is dropped.
+    /// Sends the held parks once every reveal is in place, for a while if needed, or is over
+    /// (failed, gone or parked again), or the deadline has passed with one still missing. A park
+    /// superseded by a later write of its window is dropped.
     pub(super) fn release_parks(&mut self, now: Instant) {
         let store = &self.window_tx_store;
-        self.workspace_switch_manager.held_parks.retain(|&space, held| {
+        let mut held_parks = std::mem::take(&mut self.workspace_switch_manager.held_parks);
+        held_parks.retain(|&space, held| {
             held.reveals.retain_mut(|(id, target, landed)| {
                 let Some(write) = store.get(id) else {
                     return false;
@@ -895,8 +899,8 @@ impl Reactor {
                     *landed = None;
                     return !held.parks.iter().any(|(_, txid, ..)| *txid == write.txid);
                 }
-                // Apps answer before WindowServer applies the move. They also clamp sizes, so
-                // compare centers, except off the screen, where the position is clamped too.
+                // Apps answer before WindowServer applies the move. Off the screen, even the
+                // position is clamped.
                 let center = target.mid();
                 let screen = self.space_state.screen_by_space(space);
                 if write.needs_full_retry()
@@ -907,8 +911,7 @@ impl Reactor {
                 let Some(frame) = window_server::get_window_frame(*id) else {
                     return false;
                 };
-                let in_place = frame.contains(center) || target.contains(frame.mid());
-                *landed = in_place.then(|| landed.unwrap_or(now));
+                *landed = is_in_place(frame, *target).then(|| landed.unwrap_or(now));
                 true
             });
             held.parks.retain_mut(|(_, txid, _, frames)| {
@@ -918,6 +921,13 @@ impl Reactor {
                 });
                 !frames.is_empty()
             });
+            held.settle = if self.may_uncover_wallpaper(space, held) {
+                HeldParks::REDRAW
+            } else if held.returning {
+                HeldParks::LANDING
+            } else {
+                Duration::ZERO
+            };
             if !held.parks.is_empty() && !held.reveals.is_empty() && Some(now) < held.due() {
                 return true;
             }
@@ -930,7 +940,59 @@ impl Reactor {
             }
             false
         });
+        self.workspace_switch_manager.held_parks = held_parks;
     }
+
+    /// Whether a window to show may have to be drawn again where the wallpaper is not seen yet:
+    /// the old and the new windows hide each other entirely.
+    fn may_uncover_wallpaper(&self, space: SpaceId, held: &HeldParks) -> bool {
+        let new = held.reveals.iter().map(|&(id, ..)| id);
+        let mut windows = new.clone().filter_map(|id| self.windows.tracked_window_id(id));
+        if !windows.any(|wid| self.windows.may_be_blank(wid)) {
+            return false;
+        }
+        let Some(screen) = self.space_state.screen_by_space(space) else { return false };
+        let screen = self.layout_manager.parking_occluders.physical_bounds(screen);
+        let frame = |id| Some(window_server::get_window_frame(id)?.intersection(&screen));
+        let old = held.parks.iter().flat_map(|(.., frames)| frames);
+        let old = old.filter_map(|&(wid, _)| self.windows.window(wid)?.info.sys_id);
+        let old: Vec<_> = old.filter_map(frame).collect();
+        let new: Vec<_> = new.filter_map(frame).collect();
+        old.iter().all(|&old| is_covered(old, &new)) && new.iter().all(|&new| is_covered(new, &old))
+    }
+}
+
+/// Apps clamp sizes, so only the centers tell.
+fn is_in_place(frame: CGRect, target: CGRect) -> bool {
+    frame.contains(target.mid()) || target.contains(frame.mid())
+}
+
+/// The widest strip left bare that does not count: a gap, or what a terminal that only takes whole
+/// cells leaves of its tile.
+const SEAM: f64 = 20.;
+
+/// Whether `windows` cover `rect` together, but for a seam.
+pub(super) fn is_covered(rect: CGRect, windows: &[CGRect]) -> bool {
+    if rect.size.width <= SEAM || rect.size.height <= SEAM {
+        return true;
+    }
+    let Some((window, others)) = windows.split_first() else { return false };
+    let (min, max) = (rect.min(), rect.max());
+    let (left, right) =
+        (window.min().x.clamp(min.x, max.x), window.max().x.clamp(min.x, max.x));
+    let (top, bottom) =
+        (window.min().y.clamp(min.y, max.y), window.max().y.clamp(min.y, max.y));
+    // What is left of `rect` on each side of the window.
+    [
+        (min.x, min.y, left, max.y),
+        (right, min.y, max.x, max.y),
+        (left, min.y, right, top),
+        (left, bottom, right, max.y),
+    ]
+    .into_iter()
+    .all(|(x0, y0, x1, y1)| {
+        is_covered(CGRect::new(CGPoint::new(x0, y0), CGSize::new(x1 - x0, y1 - y0)), others)
+    })
 }
 
 fn reduce_motion_enabled() -> bool {

@@ -1646,6 +1646,7 @@ impl Reactor {
                 return Ok(());
             }
             Event::SystemWoke => {
+                self.windows.note_woke(Instant::now());
                 self.drag_manager.reset();
                 self.suppress_auto_workspace_switch_until_input = true;
                 self.workspace_switch_manager.clear_auto_rollback();

@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rift_protocol::WindowClaimFlags;
 
@@ -44,6 +44,11 @@ struct PendingExternalMove {
     observed_space: SpaceId,
 }
 
+/// How long a window must be shown to count as drawn: Ghostty had not in 0.2 s after 2 minutes.
+const DRAW_TIME: Duration = Duration::from_secs(1);
+/// How long a hidden window keeps its contents: all did for 76 s, but not for 127 s.
+const CONTENTS_LIFETIME: Duration = Duration::from_secs(60);
+
 /// The complete reactor-owned state for one AX window identity.
 #[derive(Debug, Default)]
 pub struct WindowRecord {
@@ -62,6 +67,10 @@ pub struct WindowRecord {
     claim: Option<WindowClaim>,
     /// When Rift first saw it. Windows found together, as at launch, share it.
     opened_at: Option<Instant>,
+    /// Since when its workspace is shown.
+    shown_at: Option<Instant>,
+    /// When it was last known to be shown for `DRAW_TIME`.
+    drawn_at: Option<Instant>,
     /// The last frame its user or its app gave it while floating, or the one it had when its
     /// workspace left the floating layout.
     floating_frame: Option<objc2_core_foundation::CGRect>,
@@ -1194,6 +1203,30 @@ impl WindowStore {
         if let Some(record) = self.windows.get_mut(&window) {
             record.opened_at = Some(at);
         }
+    }
+
+    /// Note whether the workspace of `window` is shown.
+    pub(crate) fn note_shown(&mut self, window: WindowId, shown: bool, now: Instant) {
+        if let Some(record) = self.windows.get_mut(&window) {
+            if record.shown_at.is_some_and(|at| now - at >= DRAW_TIME) {
+                record.drawn_at = Some(now);
+            }
+            record.shown_at = shown.then(|| record.shown_at.unwrap_or(now));
+        }
+    }
+
+    /// The time asleep does not count in an `Instant`, so no window is sure to have its contents.
+    pub(crate) fn note_woke(&mut self, now: Instant) {
+        for record in self.windows.values_mut() {
+            record.shown_at = record.shown_at.map(|_| now);
+            record.drawn_at = None;
+        }
+    }
+
+    /// Whether the app may have dropped the contents of `window` before it was shown again.
+    pub(crate) fn may_be_blank(&self, window: WindowId) -> bool {
+        let times = self.record(window).and_then(|record| record.shown_at.zip(record.drawn_at));
+        times.is_none_or(|(shown, drawn)| shown - drawn > CONTENTS_LIFETIME)
     }
 
     pub(crate) fn opened_at(&self, window: WindowId) -> Option<Instant> {

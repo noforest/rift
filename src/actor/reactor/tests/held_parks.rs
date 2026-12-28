@@ -43,6 +43,13 @@ fn ack(reactor: &mut Reactor, wid: WindowId) {
     reactor.handle_event(event);
 }
 
+/// Has `wid`, hidden, last shown for `time` and until `ago`.
+fn last_shown(reactor: &mut Reactor, wid: WindowId, time: Duration, ago: Duration) {
+    let until = Instant::now() - ago;
+    reactor.windows.note_shown(wid, true, until - time);
+    reactor.windows.note_shown(wid, false, until);
+}
+
 /// When the parks are due once every reveal has landed.
 fn due(reactor: &Reactor) -> Instant {
     reactor.workspace_switch_manager.held_parks[&SpaceId::new(1)].due().unwrap()
@@ -169,6 +176,9 @@ fn switch_with_window_server_at(frame: CGRect) -> (Apps, Reactor, WindowServerId
     let (mut apps, mut reactor) = one_window_per_workspace(2);
     let id = reactor.test_window_server_id(app(2));
     window_server::set_window_frame_override(id, Some(frame));
+    // Its app may have to draw it again.
+    let old = reactor.test_window_server_id(app(1));
+    window_server::set_window_frame_override(old, Some(SCREEN));
     switch(&mut reactor, 1);
     assert_eq!(writes(&mut apps), [(app(2), true)]);
     ack(&mut reactor, app(2));
@@ -186,8 +196,8 @@ fn parks_wait_until_window_server_shows_the_new_window() {
     reactor.handle_loop_event(Event::WindowServerMoved);
     assert_eq!(writes(&mut apps), [], "its contents are not on screen yet");
     let due = due(&reactor);
-    assert!(due >= before + HeldParks::REVEAL_SETTLE);
-    assert!(due <= Instant::now() + HeldParks::REVEAL_SETTLE);
+    assert!(due >= before + HeldParks::REDRAW);
+    assert!(due <= Instant::now() + HeldParks::REDRAW);
     reactor.release_parks(due - Duration::from_millis(1));
     assert_eq!(writes(&mut apps), []);
     reactor.release_parks(due);
@@ -196,13 +206,13 @@ fn parks_wait_until_window_server_shows_the_new_window() {
 }
 
 #[test]
-fn the_reactor_parks_after_the_settle_without_another_event() {
+fn the_reactor_parks_after_the_redraw_without_another_event() {
     let (mut apps, reactor, id) = switch_with_window_server_at(SCREEN);
     assert_eq!(writes(&mut apps), []);
     let (events_tx, events) = actor::channel();
     Executor::run(async move {
         let wait = async {
-            Timer::sleep(HeldParks::REVEAL_SETTLE * 4).await;
+            Timer::sleep(HeldParks::REDRAW * 3).await;
             drop(events_tx);
         };
         tokio::join!(Reactor::run_reactor_loop(Rc::new(RefCell::new(reactor)), events), wait);
@@ -220,15 +230,16 @@ fn a_window_that_leaves_its_place_settles_again() {
     reactor.release_parks(late);
     window_server::set_window_frame_override(id, Some(SCREEN));
     reactor.release_parks(late);
-    assert_eq!(due(&reactor), late + HeldParks::REVEAL_SETTLE);
+    assert_eq!(due(&reactor), late + HeldParks::REDRAW);
     reactor.release_parks(first);
     assert_eq!(writes(&mut apps), []);
 
-    // The deadline still wins.
+    // The deadline is only for a window that is not there yet.
     let held = &mut reactor.workspace_switch_manager.held_parks;
     held.get_mut(&SpaceId::new(1)).unwrap().deadline = Some(first);
-    assert_eq!(due(&reactor), first);
-    reactor.release_parks(first);
+    let settled = due(&reactor);
+    assert_eq!(settled, late + HeldParks::REDRAW);
+    reactor.release_parks(settled);
     assert_eq!(writes(&mut apps), [(app(1), false)]);
     window_server::set_window_frame_override(id, None);
 }
@@ -238,8 +249,9 @@ fn a_switch_during_the_settle_replaces_the_parks() {
     let (mut apps, mut reactor, id) = switch_with_window_server_at(SCREEN);
     switch(&mut reactor, 0);
     assert_eq!(writes(&mut apps), [(app(1), true)]);
-    // WindowServer knows no frame of this one, so it has nothing to settle.
     ack(&mut reactor, app(1));
+    // The one that never left is still in front, so nobody sees the other one stay.
+    reactor.release_parks(Instant::now() + HeldParks::REDRAW);
     assert_eq!(writes(&mut apps), [(app(2), false)]);
     window_server::set_window_frame_override(id, None);
 }
@@ -248,9 +260,14 @@ fn a_switch_during_the_settle_replaces_the_parks() {
 fn a_window_clamped_to_another_size_has_landed() {
     for side in [300., 2500.] {
         let clamped = CGRect::new(SCREEN.origin, CGSize::new(side, side));
-        let (mut apps, mut reactor, id) = switch_with_window_server_at(clamped);
-        let due = due(&reactor);
-        reactor.release_parks(due);
+        let (mut apps, mut reactor, id) = switch_with_window_server_at(PARKED);
+        window_server::set_window_frame_override(id, Some(clamped));
+        reactor.handle_loop_event(Event::WindowServerMoved);
+        // The small one leaves the wallpaper to see anyway: there is nothing to wait for.
+        if side == 2500. {
+            assert_eq!(writes(&mut apps), []);
+            reactor.release_parks(Instant::now() + HeldParks::REDRAW);
+        }
         assert_eq!(writes(&mut apps), [(app(1), false)], "side: {side}");
         window_server::set_window_frame_override(id, None);
     }
@@ -266,6 +283,7 @@ fn a_quick_return_does_not_take_a_window_yet_to_be_parked_for_a_landed_one() {
     let returning = reactor.test_window_server_id(app(1));
     window_server::set_window_frame_override(returning, Some(SCREEN));
     ack(&mut reactor, app(1));
+    last_shown(&mut reactor, app(1), Duration::from_secs(5), Duration::ZERO);
     switch(&mut reactor, 0);
     assert_eq!(writes(&mut apps), [(app(1), true)]);
     ack(&mut reactor, app(1));
@@ -285,4 +303,89 @@ fn a_quick_return_does_not_take_a_window_yet_to_be_parked_for_a_landed_one() {
     for id in [shown, returning] {
         window_server::set_window_frame_override(id, None);
     }
+}
+
+#[test]
+fn parks_only_wait_for_a_window_that_may_be_blank_and_has_the_area_of_the_old_one() {
+    let half = CGRect::new(SCREEN.origin, CGSize::new(1000., 500.));
+    let secs = Duration::from_secs;
+    let (long, brief) = (secs(5), Duration::from_millis(200));
+    let cases = [
+        // Shown for how long and until when, before how long ago, if ever.
+        (SCREEN, SCREEN, Some((long, secs(5))), false),
+        (SCREEN, SCREEN, Some((long, secs(70))), true),
+        (SCREEN, SCREEN, None, true),
+        // A terminal that only takes whole cells.
+        (SCREEN, CGRect::new(SCREEN.origin, CGSize::new(993., 989.)), Some((long, secs(70))), true),
+        // It had no time to draw since.
+        (SCREEN, SCREEN, Some((brief, secs(5))), true),
+        // From a float, then to a float.
+        (half, SCREEN, Some((long, secs(70))), false),
+        (SCREEN, half, Some((long, secs(70))), false),
+    ];
+    for (old, new, shown, waits) in cases {
+        let (mut apps, mut reactor) = one_window_per_workspace(2);
+        let case = format!("{old:?} before {new:?}, shown {shown:?}");
+        if let Some((time, ago)) = shown {
+            last_shown(&mut reactor, app(2), time, ago);
+        }
+        let ids = [app(1), app(2)].map(|wid| reactor.test_window_server_id(wid));
+        window_server::set_window_frame_override(ids[0], Some(old));
+        window_server::set_window_frame_override(ids[1], Some(PARKED));
+        // The old window stays in front.
+        set_window_order(&reactor, &[app(1), app(2)]);
+        switch(&mut reactor, 1);
+        ack(&mut reactor, app(2));
+        assert_eq!(writes(&mut apps), [(app(2), true)], "{case}");
+
+        let before = Instant::now();
+        window_server::set_window_frame_override(ids[1], Some(new));
+        reactor.handle_loop_event(Event::WindowServerMoved);
+        if waits {
+            let due = due(&reactor);
+            assert!(due >= before + HeldParks::REDRAW, "{case}");
+            assert!(due <= Instant::now() + HeldParks::REDRAW, "{case}");
+            assert_eq!(writes(&mut apps), [], "{case}");
+            reactor.release_parks(due);
+        }
+        // Else on the event that put it in place.
+        assert_eq!(writes(&mut apps), [(app(1), false)], "{case}");
+        window_server::set_space_window_list_for_connection_override(None);
+        ids.iter().for_each(|&id| window_server::set_window_frame_override(id, None));
+    }
+}
+
+#[test]
+fn a_window_that_stayed_on_screen_keeps_its_contents_but_not_through_sleep() {
+    let (_, mut reactor) = one_window_per_workspace(1);
+    let now = Instant::now();
+    let mut blank = |shown, secs| {
+        reactor.windows.note_shown(app(1), shown, now + Duration::from_secs(secs));
+        reactor.windows.may_be_blank(app(1))
+    };
+    // As when a switch takes the window along: it is shown before and after.
+    assert!(!blank(true, 100));
+    blank(false, 200);
+    assert!(!blank(true, 259));
+    blank(false, 300);
+    assert!(blank(true, 361));
+    // Its contents are there again, then lost while asleep.
+    blank(false, 370);
+    assert!(!blank(true, 375));
+    reactor.handle_event(Event::SystemWoke);
+    assert!(reactor.windows.may_be_blank(app(1)));
+}
+
+#[test]
+fn windows_cover_another_together_unless_they_leave_a_gap() {
+    let rect = |x, y, w, h| CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
+    let old = rect(100., 100., 800., 800.);
+    let (left, top, bottom) =
+        (rect(0., 0., 499.5, 1000.), rect(500., 0., 500., 500.), rect(500., 500., 500., 500.));
+    let covered = |tiles: &[CGRect]| animation::is_covered(old, tiles);
+    assert!(covered(&[left, left, bottom, top]));
+    assert!(covered(&[left, top, rect(500., 510., 500., 490.)]));
+    assert!(!covered(&[left, left, bottom]));
+    assert!(!covered(&[left, top, rect(500., 530., 500., 470.)]));
+    assert!(!covered(&[]));
 }

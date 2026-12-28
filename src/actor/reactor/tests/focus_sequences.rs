@@ -7,6 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use test_log::test;
 
+use super::super::managers::HeldParks;
 use super::*;
 use crate::actor::{input, window_notify};
 use crate::common::config::{AppWorkspaceRule, LayoutSettings, VirtualWorkspaceSettings};
@@ -112,6 +113,8 @@ struct Sim {
     exposed: bool,
     /// Its app acknowledges a raise but does nothing.
     stuck: Option<WindowId>,
+    /// It has yet to look at what Rift asks.
+    asleep: Option<pid_t>,
     /// How often Rift found nothing new after 10 ms.
     waits: usize,
     workspace: BTreeMap<WindowId, usize>,
@@ -184,6 +187,7 @@ impl Sim {
             primes: 0,
             exposed: false,
             stuck: None,
+            asleep: None,
             waits: 0,
             workspace: BTreeMap::new(),
             floating: BTreeMap::new(),
@@ -385,7 +389,8 @@ impl Sim {
             }
         }
         let mut requests = Vec::new();
-        for (&pid, rx) in &mut self.requests {
+        let asleep = self.asleep;
+        for (&pid, rx) in self.requests.iter_mut().filter(|(pid, _)| Some(**pid) != asleep) {
             requests.extend(std::iter::from_fn(|| Some((pid, rx.try_recv().ok()?.1))));
         }
         for (pid, request) in requests {
@@ -401,12 +406,9 @@ impl Sim {
                         _ if !self.order.contains(&window) => FocusExecution::Missing,
                         FocusMode::AlreadyFocused => FocusExecution::AlreadyFocused,
                         _ if !authority.try_issue() => FocusExecution::Cancelled,
-                        FocusMode::NativeInPlace => {
+                        // Neither changes the order, as measured on macOS 27.
+                        FocusMode::NativeInPlace | FocusMode::NativeFirst => {
                             self.make_key(window, false);
-                            FocusExecution::NativeOnly
-                        }
-                        FocusMode::NativeFirst => {
-                            self.activate(window);
                             FocusExecution::NativeOnly
                         }
                         FocusMode::Raise => {
@@ -448,8 +450,17 @@ impl Sim {
                     for event in self.frames.simulate_events_for_requests(vec![request]) {
                         self.send(pid, event);
                     }
+                    self.show_frames();
                 }
             }
+        }
+    }
+
+    /// Have WindowServer report the frames that the apps applied.
+    fn show_frames(&self) {
+        for (window, state) in &self.frames.windows {
+            let id = WindowServerId::new(window.idx.get());
+            window_server::set_window_frame_override(id, Some(state.frame));
         }
     }
 
@@ -575,6 +586,7 @@ impl Sim {
         window_server::set_window_spaces_override(id, Some(vec![1]));
         window_server::set_window_ordered_in_override(id, Some(true));
         self.frames.windows.insert(window, TestWindowState { frame, ..Default::default() });
+        self.show_frames();
         self.workspace.insert(window, self.active);
         self.floating.insert(window, floating);
         if floating {
@@ -782,6 +794,9 @@ impl Sim {
             }
             Switch(to) | Move(to) if to == self.active => return Ok(()),
             Switch(to) => {
+                if step.salt % 2 == 0 {
+                    keep_contents(self);
+                }
                 self.left.remove(&self.active);
                 if let Some(key) = key.filter(|key| settled && before.contains(key)) {
                     let frames = before.iter().map(|&w| self.frame(w)).collect();
@@ -2293,4 +2308,143 @@ fn a_key_press_does_not_delay_what_a_command_or_a_close_asks_for() {
         window_server::set_space_window_list_for_connection_override(None);
         assert!(floats_are_in_front(&sim), "salt {salt}, {case}: {:?}", sim.shown());
     }
+}
+
+/// Every hidden window was shown long enough, and so recently that it kept its contents.
+fn keep_contents(sim: &mut Sim) {
+    let now = Instant::now();
+    for (&window, &workspace) in &sim.workspace {
+        if workspace != sim.active {
+            let windows = &mut sim.reactor.windows;
+            windows.note_shown(window, true, now - Duration::from_secs(5));
+            windows.note_shown(window, false, now);
+        }
+    }
+}
+
+/// Switch workspaces and let everything but the settle time of the hold go by.
+fn switch(sim: &mut Sim, to: usize) {
+    sim.active = to;
+    sim.asked = 0;
+    sim.command(LayoutCommand::SwitchToWorkspace(to));
+    sim.settle().unwrap();
+}
+
+fn held(sim: &Sim) -> Option<&HeldParks> {
+    sim.reactor.workspace_switch_manager.held_parks.get(&SpaceId::new(1))
+}
+
+/// Whether the user could see part of `window` if nothing was over it.
+fn on_screen(sim: &Sim, window: WindowId) -> bool {
+    let part = sim.frame(window).intersection(&SCREEN).size;
+    part.width > 4. && part.height > 4.
+}
+
+#[test]
+fn the_old_windows_leave_at_once_unless_the_wallpaper_could_show_behind_them() {
+    let (tile, float) = (Open(false, 0), Open(true, 0));
+    // What each workspace has, and whether they hide each other entirely.
+    let cases: [(&[Action], &[Action], bool); 6] = [
+        (&[tile], &[tile], true),
+        (&[tile], &[tile, tile], true),
+        (&[tile, tile], &[tile], true),
+        (&[tile], &[tile, float, float], true),
+        (&[float], &[tile], false),
+        (&[tile], &[float], false),
+    ];
+    for (left, shown, same_area) in cases {
+        for (salt, kept) in (1..20).flat_map(|salt| [(salt, true), (salt, false)]) {
+            let actions = [shown, &[Switch(1)], left, &[Switch(0), Switch(1)]].concat();
+            let mut sim = reach(salt, &actions);
+            let old = sim.shown();
+            let case = format!("{left:?} to {shown:?}, salt {salt}, kept: {kept}");
+            if kept {
+                keep_contents(&mut sim);
+            } else {
+                sim.reactor.windows.note_woke(Instant::now());
+            }
+            let order = sim.order.clone();
+            switch(&mut sim, 0);
+            let holds = same_area && !kept;
+            assert_eq!(held(&sim).is_some(), holds, "{case}");
+            assert!(old.iter().all(|&w| on_screen(&sim, w) == holds), "{case}");
+            if holds && shown.len() == 1 {
+                assert_eq!(sim.order, order, "{case}: the old window is seen through the new one");
+            }
+
+            // Quick return, with the old windows still there or not.
+            switch(&mut sim, 1);
+            sim.pause().unwrap();
+            assert!(sim.order.iter().all(|&w| on_screen(&sim, w) == (sim.workspace[&w] == 1)));
+        }
+    }
+    window_server::set_space_window_list_for_connection_override(None);
+}
+
+#[test]
+fn a_switch_keeps_the_order_and_the_keyboard_whichever_window_had_it() {
+    // The windows come in front of a tile that covers them all.
+    let away = [Switch(1), Open(false, 0), Switch(0)];
+    for (focus, salt) in (0..4).flat_map(|focus| (1..20).map(move |salt| (focus, salt))) {
+        let mut sim = reach(salt, &TWO_AND_TWO);
+        let window = sim.shown()[focus];
+        sim.hover(window);
+        sim.settle().unwrap();
+        sim.pause().unwrap();
+        let before = (sim.shown(), sim.key);
+        for action in away {
+            sim.play(Step { action, late: false, salt }).unwrap();
+        }
+        // Tiles side by side have no visible order.
+        let floats = |windows: Vec<WindowId>, sim: &Sim| {
+            windows.into_iter().filter(|&w| sim.floats(w)).collect::<Vec<_>>()
+        };
+        assert_eq!(floats(sim.shown(), &sim), floats(before.0, &sim), "{focus}, salt {salt}");
+        assert_eq!(sim.key, before.1, "{focus}, salt {salt}");
+        assert!(floats_are_in_front(&sim), "{focus}, salt {salt}: {:?}", sim.shown());
+    }
+    window_server::set_space_window_list_for_connection_override(None);
+}
+
+/// Let `delay` go by in real time, with each timer that Rift sets.
+fn wait(sim: &mut Sim, delay: Duration) {
+    let until = Instant::now() + delay;
+    while Instant::now() < until {
+        sim.settle().unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        sim.reactor.expire_focus(Instant::now());
+        sim.reactor.release_parks(Instant::now());
+    }
+    sim.settle().unwrap();
+}
+
+#[test]
+fn the_old_windows_stay_until_a_slow_app_has_answered_but_not_for_ever() {
+    // Alone, or with another tile whose app answers at once.
+    let (tile, millis) = (Open(false, 0), Duration::from_millis);
+    for (shown, wakes) in
+        [&[tile][..], &[tile, tile]].into_iter().flat_map(|shown| [(shown, true), (shown, false)])
+    {
+        let actions = [shown, &[Switch(1), tile, Switch(0), Switch(1)]].concat();
+        let mut sim = reach(1, &actions);
+        let old = sim.shown()[0];
+        let slow = sim.left[&0].0;
+        keep_contents(&mut sim);
+        sim.asleep = Some(slow.pid);
+        let start = Instant::now();
+        switch(&mut sim, 0);
+        wait(&mut sim, millis(400));
+        assert!(on_screen(&sim, old) && !on_screen(&sim, slow), "{shown:?}");
+        if wakes {
+            sim.asleep = None;
+            sim.settle().unwrap();
+            assert!(on_screen(&sim, slow), "{shown:?}");
+        } else {
+            wait(&mut sim, millis(700).saturating_sub(start.elapsed()));
+            assert!(on_screen(&sim, old), "{shown:?}");
+            wait(&mut sim, millis(1500).saturating_sub(start.elapsed()));
+        }
+        assert!(!on_screen(&sim, old), "{shown:?}, wakes: {wakes}");
+    }
+    window_server::set_space_window_list_for_connection_override(None);
 }

@@ -152,17 +152,24 @@ pub(super) struct HeldParks {
     pub(super) reveals: Vec<(WindowServerId, CGRect, Option<Instant>)>,
     pub(super) parks: Vec<(pid_t, TransactionId, FrameMode, Vec<(WindowId, CGRect)>)>,
     pub(super) deadline: Option<Instant>,
+    /// Whether a window to show was in place before it was asked to: its own park may yet land.
+    pub(super) returning: bool,
+    /// How long every window to show has to stay in place.
+    pub(super) settle: Duration,
 }
 
 impl HeldParks {
-    /// WindowServer reports a window in place up to 50 ms before its contents are on screen.
-    pub(super) const REVEAL_SETTLE: Duration = Duration::from_millis(50);
+    /// An app that dropped its contents took up to 157 ms to draw again, unseen behind the old
+    /// windows, once its window was in place.
+    pub(super) const REDRAW: Duration = Duration::from_millis(200);
+    /// How long after its app answered WindowServer can still show a window at its old place.
+    pub(super) const LANDING: Duration = Duration::from_millis(50);
 
     /// When the parks are due if nothing else happens.
     pub(super) fn due(&self) -> Option<Instant> {
         let landed = self.reveals.iter().map(|&(_, _, landed)| landed);
         let landed = landed.collect::<Option<Vec<_>>>().and_then(|all| all.into_iter().max());
-        landed.map(|at| at + Self::REVEAL_SETTLE).into_iter().chain(self.deadline).min()
+        landed.map(|at| at + self.settle).or(self.deadline)
     }
 }
 
@@ -494,6 +501,12 @@ impl Reactor {
         for update in inline.iter_mut().flatten().chain(&mut rest) {
             if update.frames.is_empty() {
                 continue;
+            }
+            let workspaces = self.layout_manager.layout_engine.workspaces();
+            let active = workspaces.active_workspace(update.space);
+            for &(window, _) in &update.frames {
+                let shown = self.windows.workspace_for_window(window) == active;
+                self.windows.note_shown(window, shown, Instant::now());
             }
             let changed = AnimationManager::apply_layout_with_occluded(
                 self,
