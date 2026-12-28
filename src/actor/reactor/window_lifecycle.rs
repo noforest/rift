@@ -598,7 +598,14 @@ impl Reactor {
         // Rejoin the tree even while the owner is dormant; arrange only a visible one.
         self.reconcile_window_membership(changes, window, Some(target));
         if available {
-            self.refocus_state = RefocusState::Pending(target, None);
+            if self.main_window() == Some(window)
+                && !self.window_in_non_active_workspace(target, window)
+            {
+                // It still has the keyboard. Asking again could take it from a new click.
+                self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(target, window));
+            } else {
+                self.refocus_state = RefocusState::Pending(target, None);
+            }
             changes.arrange(Some(target), Presentation::Animated);
             changes.refresh_ffm = true;
         }

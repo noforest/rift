@@ -3575,6 +3575,7 @@ impl Reactor {
         active_windows: Vec<(WindowServerId, Option<SpaceId>)>,
         preserve_missing_assignments: bool,
         invalidated_spaces: &[SpaceId],
+        previously_active: &HashSet<SpaceId>,
     ) {
         self.stale_cleanup_state =
             if self.space_state.screens.iter().all(|screen| screen.space.is_none()) {
@@ -3599,7 +3600,14 @@ impl Reactor {
         changes.inventory_all = true;
 
         let command_space = self.workspace_command_space();
-        if let Some(space) = command_space {
+        // The window with the keyboard can be in full screen, here before the display shows it or
+        // on another display.
+        let in_fullscreen = self
+            .main_window()
+            .is_some_and(|main| self.windows.is_window_native_fullscreen_suspended(main));
+        if let Some(space) =
+            command_space.filter(|space| !previously_active.contains(space) || !in_fullscreen)
+        {
             changes.desktop_focus = Some(space);
         }
         if let Some(space) = command_space.or_else(|| {
@@ -4099,6 +4107,7 @@ impl Reactor {
             active_windows,
             !membership_complete,
             &invalidated_spaces,
+            &previously_active,
         );
         if membership_complete {
             self.windows.clear_pending_external_moves();
@@ -5150,8 +5159,11 @@ impl Reactor {
             LayoutEvent::WindowRemoved(window) => Some(window),
             _ => None,
         };
-        let departed_window =
-            removed.or(suspended.filter(|&w| self.windows.is_temporarily_unavailable(w)));
+        // A window that goes full screen takes the focus along.
+        let departed_window = removed.or(suspended.filter(|&w| {
+            self.windows.is_temporarily_unavailable(w)
+                && !self.windows.is_window_native_fullscreen_suspended(w)
+        }));
         let departed_pid = match event {
             LayoutEvent::AppClosed(pid) => Some(pid),
             _ => None,

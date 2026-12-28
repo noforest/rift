@@ -2448,3 +2448,177 @@ fn the_old_windows_stay_until_a_slow_app_has_answered_but_not_for_ever() {
     }
     window_server::set_space_window_list_for_connection_override(None);
 }
+
+const FULLSCREEN: u64 = 0x400000001;
+
+/// What macOS reports when the display shows `space`, with `window` in full screen or not.
+fn show_space(sim: &mut Sim, space: Option<u64>, window: Option<WindowId>) {
+    let windows: Vec<_> = sim.order.iter().map(|w| WindowServerId::new(w.idx.get())).collect();
+    let user = SpaceId::new(1);
+    let event = space_state_event_with(vec![SCREEN], vec![space.map(SpaceId::new)], |state| {
+        if window.is_some() {
+            state.fullscreen_spaces.insert(SpaceId::new(FULLSCREEN));
+        }
+        if space.is_some() {
+            state.active_window_spaces = windows.into_iter().map(|id| (id, user)).collect();
+        }
+    });
+    sim.reactor.handle_loop_event(event);
+    sim.settle().unwrap();
+}
+
+/// `window`, which has the keyboard, goes full screen. Its appearance there, the new list of
+/// Spaces and the inventory of its app can each be the first to tell.
+fn enter_fullscreen(sim: &mut Sim, window: WindowId, first: usize) {
+    let id = WindowServerId::new(window.idx.get());
+    let fullscreen = SpaceId::new(FULLSCREEN);
+    window_server::set_window_spaces_override(id, Some(vec![FULLSCREEN]));
+    // Still key, but no longer on this Space.
+    sim.order.retain(|&w| w != window);
+    sim.reorder();
+    let info = sim.reactor.windows.window(window).unwrap().info.clone();
+    let inventory = |sim: &mut Sim| {
+        sim.reactor.space_state.fullscreen_spaces.insert(fullscreen);
+        let known = sim.workspace.keys().copied().filter(|w| w.pid == window.pid).collect();
+        sim.reactor.discover_test_windows(window.pid, vec![(window, info.clone())], known);
+        sim.settle().unwrap();
+    };
+    for step in (0..3).map(|step| (first + step) % 3) {
+        match step {
+            0 => {
+                let kind = SpaceEventKind::Fullscreen;
+                window_server_appeared(&mut sim.reactor, id, fullscreen, kind);
+            }
+            1 => show_space(sim, Some(1), Some(window)),
+            _ => inventory(sim),
+        }
+        sim.settle().unwrap();
+    }
+    // Its app can replace the AX window meanwhile.
+    sim.reactor.handle_loop_event(Event::WindowDestroyed(window));
+    show_space(sim, Some(1), Some(window));
+    inventory(sim);
+    sim.reactor.handle_loop_event(Event::WindowServerReordered(id));
+    show_space(sim, None, Some(window));
+}
+
+/// `window` is back from full screen, still with the keyboard.
+fn leave_fullscreen(sim: &mut Sim, window: WindowId) {
+    let id = WindowServerId::new(window.idx.get());
+    window_server::set_window_spaces_override(id, Some(vec![1]));
+    sim.order.insert(0, window);
+    sim.reorder();
+    show_space(sim, Some(1), None);
+    window_server_appeared(&mut sim.reactor, id, SpaceId::new(1), SpaceEventKind::User);
+    sim.settle().unwrap();
+}
+
+#[test]
+fn a_window_that_goes_full_screen_keeps_the_keyboard_there_and_back() {
+    use LayoutMode::*;
+    let (tile, float) = (Open(false, 0), Open(true, 0));
+    // The last one opened goes full screen: alone, beside a tile of another app or of its own,
+    // or with a float.
+    let cases: [&[Action]; 6] = [
+        &[tile],
+        &[tile, tile],
+        &[tile, Open(false, 1)],
+        &[float, tile],
+        &[tile, float],
+        &[float, float],
+    ];
+    const FINDER: pid_t = FIRST_PID - 1;
+    for mode in [MasterStack, Bsp, Traditional, Stack, Scrolling, Floating] {
+        for (actions, first) in cases.iter().flat_map(|case| (0..3).map(move |first| (case, first)))
+        {
+            let case = format!("{mode:?}, {actions:?}, first: {first}");
+            let enter = || {
+                let mut sim = reach(1, &[&[Layout(mode)][..], actions].concat());
+                sim.pause().unwrap();
+                let window = sim.key.unwrap();
+                sim.asked = 0;
+                enter_fullscreen(&mut sim, window, first);
+                assert_eq!((sim.key, sim.asked), (Some(window), 0), "{case}");
+                (sim, window)
+            };
+            let (mut sim, window) = enter();
+            leave_fullscreen(&mut sim, window);
+            let focused = sim.reactor.layout_manager.layout_engine.focused_window();
+            assert_eq!((sim.key, focused), (Some(window), Some(window)), "{case}, back");
+
+            // Closed there, with the display back on the desktop.
+            let (mut sim, window) = enter();
+            let next = sim.order.iter().copied().find(|w| w.pid == window.pid);
+            sim.close(window, None);
+            sim.settle().unwrap();
+            show_space(&mut sim, Some(1), None);
+            assert_eq!(sim.key, next, "{case}, closed");
+            assert_eq!(sim.front == Some(FINDER), actions.len() == 1, "{case}, closed");
+
+            // The user goes to the desktop while the window stays in full screen.
+            let (mut sim, window) = enter();
+            show_space(&mut sim, Some(1), Some(window));
+            assert_eq!(sim.front == Some(FINDER), actions.len() == 1, "{case}, desktop");
+        }
+    }
+    // Without one, an empty desktop gets the focus even if it was already shown.
+    let mut sim = reach(1, &[]);
+    sim.front = None;
+    show_space(&mut sim, Some(1), None);
+    assert_eq!(sim.front, Some(FINDER));
+    window_server::set_space_window_list_for_connection_override(None);
+}
+
+#[test]
+fn a_full_screen_window_keeps_the_keyboard_beside_an_empty_display() {
+    let mut sim = reach(1, &[Open(false, 0)]);
+    let window = sim.key.unwrap();
+    let id = WindowServerId::new(window.idx.get());
+    let second = CGRect::new(CGPoint::new(SCREEN.size.width, 0.), SCREEN.size);
+    let show = |sim: &mut Sim, first: Option<u64>, windows: &[WindowServerId]| {
+        let spaces = vec![first.map(SpaceId::new), Some(SpaceId::new(9))];
+        let event = space_state_event_with(vec![SCREEN, second], spaces, |state| {
+            state.fullscreen_spaces.insert(SpaceId::new(FULLSCREEN));
+            state.active_window_spaces =
+                windows.iter().map(|&id| (id, SpaceId::new(1))).collect();
+        });
+        sim.reactor.handle_loop_event(event);
+        sim.settle().unwrap();
+    };
+    show(&mut sim, Some(1), &[id]);
+    sim.make_key(window, true);
+    sim.settle().unwrap();
+    window_server::set_window_spaces_override(id, Some(vec![FULLSCREEN]));
+    sim.order.clear();
+    sim.reorder();
+    let space = SpaceId::new(FULLSCREEN);
+    window_server_appeared(&mut sim.reactor, id, space, SpaceEventKind::Fullscreen);
+    show(&mut sim, None, &[]);
+    assert_eq!(sim.key, Some(window));
+    window_server::set_space_window_list_for_connection_override(None);
+}
+
+#[test]
+fn a_click_during_the_return_from_full_screen_wins() {
+    for salt in 1..20 {
+        let mut sim = reach(salt, &[Open(false, 0), Open(false, 0), Open(false, 0)]);
+        let window = sim.key.unwrap();
+        enter_fullscreen(&mut sim, window, 0);
+        let clicked = sim.order[0];
+        sim.reactor.handle_loop_event(Event::FocusInput);
+        sim.make_key(clicked, true);
+        // Rift hears of the click after the return.
+        let click = std::mem::take(&mut sim.events);
+        let id = WindowServerId::new(window.idx.get());
+        window_server::set_window_spaces_override(id, Some(vec![1]));
+        sim.order.push(window);
+        sim.reorder();
+        show_space(&mut sim, Some(1), None);
+        window_server_appeared(&mut sim.reactor, id, SpaceId::new(1), SpaceEventKind::User);
+        sim.settle().unwrap();
+        sim.events.extend(click);
+        sim.settle().unwrap();
+        assert_eq!(focused(&sim)[..3], [Some(clicked); 3], "salt {salt}");
+    }
+    window_server::set_space_window_list_for_connection_override(None);
+}
