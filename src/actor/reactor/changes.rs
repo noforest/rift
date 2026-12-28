@@ -55,6 +55,9 @@ pub(super) struct Changes {
     tiled_transfer: Option<(WindowId, SpaceId, Option<CGRect>)>,
     extra_transfers: Vec<(WindowId, SpaceId, Option<CGRect>)>,
     pub(super) desktop_focus: Option<SpaceId>,
+    /// The empty workspace switched to: the desktop gets the keyboard once the image of the old
+    /// one is taken, as its app draws the window as inactive at once.
+    pub(super) desktop_after_switch: Option<SpaceId>,
     pub(super) fallback_focus: Option<(SpaceId, Option<WindowId>)>,
     pub(super) focus: Option<FocusPlan>,
     pub(super) mouse_warp: Option<CGPoint>,

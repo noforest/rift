@@ -3315,6 +3315,9 @@ impl Reactor {
         self.direct_window = changes.direct;
         let layout_changed = arrange && self.commit_layouts(&mut changes);
         self.direct_window = None;
+        if let Some(space) = changes.desktop_after_switch {
+            self.focus_desktop_if_active_workspace_empty(space);
+        }
         if arrange && dragging {
             self.refresh_active_drag_scene();
         }
@@ -6171,6 +6174,16 @@ impl Reactor {
         let mut window = self.visible_focus_candidate_in_active_workspace(space, preferred);
         if window.is_none() {
             if !workspace_switch && self.opening_window_has_focus(space) {
+                return;
+            }
+            let switch = changes.for_space(space).presentation == Some(Presentation::WorkspaceSwitch);
+            let active = self.layout_manager.layout_engine.workspaces().active_workspace(space);
+            if switch && active.is_some_and(|id| !self.windows.workspace_has_active_window(id)) {
+                self.layout_manager
+                    .layout_engine
+                    .commit_workspace_focus(&mut self.windows, space, None);
+                changes.desktop_after_switch = Some(space);
+                changes.desktop_focus.take_if(|other| *other == space);
                 return;
             }
             if self.focus_desktop_if_active_workspace_empty(space) {
