@@ -767,7 +767,8 @@ impl AnimationManager {
         let switching = presentation == Presentation::WorkspaceSwitch;
         let held_parks = &mut reactor.workspace_switch_manager.held_parks;
         if switching {
-            held_parks.entry(space).or_default().returning = false;
+            let held = held_parks.entry(space).or_default();
+            (held.returning, held.raised) = (false, false);
         }
         // Outside a switch too: an old window that moves during the hold is parked again.
         let mut held = held_parks.get_mut(&space);
@@ -889,6 +890,7 @@ impl Reactor {
     pub(super) fn release_parks(&mut self, now: Instant) {
         let store = &self.window_tx_store;
         let mut held_parks = std::mem::take(&mut self.workspace_switch_manager.held_parks);
+        let mut drawn = Vec::new();
         held_parks.retain(|&space, held| {
             held.reveals.retain_mut(|(id, target, landed)| {
                 let Some(write) = store.get(id) else {
@@ -931,6 +933,10 @@ impl Reactor {
             if !held.parks.is_empty() && !held.reveals.is_empty() && Some(now) < held.due() {
                 return true;
             }
+            // Only a wait that ran to its end gave the new windows the time to draw.
+            if held.redraws() {
+                drawn.extend(held.reveals.iter().map(|&(id, ..)| id));
+            }
             for (pid, txid, mode, frames) in held.parks.drain(..) {
                 if let Some(app) = self.apps.get(&pid) {
                     let request =
@@ -941,6 +947,11 @@ impl Reactor {
             false
         });
         self.workspace_switch_manager.held_parks = held_parks;
+        for id in drawn {
+            if let Some(window) = self.windows.tracked_window_id(id) {
+                self.windows.note_drawn(window, now);
+            }
+        }
     }
 
     /// Whether a window to show may have to be drawn again where the wallpaper is not seen yet:

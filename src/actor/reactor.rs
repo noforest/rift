@@ -86,6 +86,9 @@ type Receiver = actor::Receiver<Event>;
 /// own. Some never get one: menu bar agents, or windows Accessibility does not report.
 const MOUSE_FOCUS_LAUNCH_HOLD: Duration = Duration::from_secs(5);
 
+/// How long after a focused window left its Space macOS may take to tell that it is in full screen.
+const FULLSCREEN_ENTRY: Duration = Duration::from_secs(1);
+
 /// How long an app that came forward with no window on screen holds off the pointer: twice what a
 /// cold launch took to show one. It must end, as clicking the desktop never shows any.
 const MOUSE_FOCUS_WINDOW_HOLD: Duration = Duration::from_secs(2);
@@ -1252,6 +1255,7 @@ impl Reactor {
             }
             Event::WindowServerMoved => {
                 self.release_parks(Instant::now());
+                self.raise_over_old_windows();
                 return;
             }
             Event::WindowServerReordered(wsid) => {
@@ -1551,6 +1555,7 @@ impl Reactor {
             let _ = tx.send(());
         }
         self.release_parks(Instant::now());
+        self.raise_over_old_windows();
         self.drag_manager.sync_motion_gate();
         self.replay_missed_hover();
     }
@@ -1647,6 +1652,10 @@ impl Reactor {
             }
             Event::SystemWoke => {
                 self.windows.note_woke(Instant::now());
+                // Nor does it count for the windows still to be drawn.
+                for held in self.workspace_switch_manager.held_parks.values_mut() {
+                    held.reveals.iter_mut().for_each(|(.., landed)| *landed = None);
+                }
                 self.drag_manager.reset();
                 self.suppress_auto_workspace_switch_until_input = true;
                 self.workspace_switch_manager.clear_auto_rollback();
@@ -3569,6 +3578,34 @@ impl Reactor {
         self.space_state.fullscreen_spaces.contains(&space)
     }
 
+    /// Whether the active app has a window in native full screen, other than `except`.
+    fn active_app_has_fullscreen_window(&self, except: Option<WindowId>) -> bool {
+        let active = self.main_window_tracker.global_frontmost();
+        self.windows.iter_native_fullscreen_records().any(|record| {
+            let window = record.current_window_id;
+            Some(window.pid) == active && Some(window) != except
+        })
+    }
+
+    /// Whether `window` is on a workspace, not in full screen.
+    fn has_own_workspace(&self, window: WindowId) -> bool {
+        self.windows.workspace_for_window(window).is_some()
+            && !self.windows.is_window_native_fullscreen_suspended(window)
+    }
+
+    /// On its way to full screen, the focused window leaves `space` before macOS tells where to.
+    /// Closed or minimized, it no longer has the focus here.
+    fn may_be_leaving(&self, space: SpaceId) -> bool {
+        let engine = &self.layout_manager.layout_engine;
+        engine.focused_window().is_some_and(|focused| {
+            let moved =
+                |native: SpaceId| native != space && window_server::space_is_user(native.get());
+            self.windows.workspace_for_window(focused)
+                == engine.workspaces().active_workspace(space)
+                && !self.windows.native_space(focused).is_some_and(moved)
+        })
+    }
+
     fn finalize_space_change(
         &mut self,
         changes: &mut Changes,
@@ -3600,15 +3637,20 @@ impl Reactor {
         changes.inventory_all = true;
 
         let command_space = self.workspace_command_space();
-        // The window with the keyboard can be in full screen, here before the display shows it or
-        // on another display.
-        let in_fullscreen = self
-            .main_window()
-            .is_some_and(|main| self.windows.is_window_native_fullscreen_suspended(main));
-        if let Some(space) =
-            command_space.filter(|space| !previously_active.contains(space) || !in_fullscreen)
-        {
+        // The app with the keyboard can have its window in full screen, here before the display
+        // shows it or on another display. A window that Rift places has the keyboard itself.
+        let placed = self.main_window().is_some_and(|main| self.has_own_workspace(main));
+        let in_fullscreen = !placed && self.active_app_has_fullscreen_window(None);
+        if let Some(space) = command_space.filter(|&space| {
+            !previously_active.contains(&space) || !in_fullscreen && !self.may_be_leaving(space)
+        }) {
             changes.desktop_focus = Some(space);
+        } else if command_space.is_some_and(|space| {
+            let active = self.layout_manager.layout_engine.workspaces().active_workspace(space);
+            active.is_some_and(|id| !self.windows.workspace_has_active_window(id))
+        }) {
+            // An app can also hide its window for good, which looks the same at first.
+            self.focus.leaves_by.get_or_insert(Instant::now() + FULLSCREEN_ENTRY);
         }
         if let Some(space) = command_space.or_else(|| {
             self.space_state
@@ -6373,7 +6415,13 @@ impl Reactor {
             workspaces.last_focused_window(space, workspaces.active_workspace(space)?)
         });
         // A window that just opened can close before the layout hears of its focus.
-        if let Some(wid) = focused.filter(departs).or_else(|| self.main_window().filter(departs))
+        // The one macOS shows during the way to full screen leaves the focus to the real one.
+        let main = || {
+            let main = self.main_window().filter(departs)?;
+            (self.has_own_workspace(main) || !self.active_app_has_fullscreen_window(Some(main)))
+                .then_some(main)
+        };
+        if let Some(wid) = focused.filter(departs).or_else(main)
             && let Some(space) = self
                 .layout_manager
                 .layout_engine

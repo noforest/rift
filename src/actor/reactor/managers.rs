@@ -156,12 +156,14 @@ pub(super) struct HeldParks {
     pub(super) returning: bool,
     /// How long every window to show has to stay in place.
     pub(super) settle: Duration,
+    /// Whether the windows to show were brought in front of the old ones.
+    pub(super) raised: bool,
 }
 
 impl HeldParks {
-    /// An app that dropped its contents took up to 157 ms to draw again, unseen behind the old
-    /// windows, once its window was in place.
-    pub(super) const REDRAW: Duration = Duration::from_millis(200);
+    /// An app that dropped its contents took up to 240 ms to draw again once its window was in
+    /// place. Until then the old windows show through it, not the wallpaper.
+    pub(super) const REDRAW: Duration = Duration::from_millis(300);
     /// How long after its app answered WindowServer can still show a window at its old place.
     pub(super) const LANDING: Duration = Duration::from_millis(50);
 
@@ -170,6 +172,11 @@ impl HeldParks {
         let landed = self.reveals.iter().map(|&(_, _, landed)| landed);
         let landed = landed.collect::<Option<Vec<_>>>().and_then(|all| all.into_iter().max());
         landed.map(|at| at + self.settle).or(self.deadline)
+    }
+
+    /// Whether every window to show is in place, but may have to be drawn again.
+    pub(super) fn redraws(&self) -> bool {
+        self.settle == Self::REDRAW && self.reveals.iter().all(|(.., landed)| landed.is_some())
     }
 }
 

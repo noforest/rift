@@ -10,7 +10,7 @@ use objc2_core_foundation::{CGPoint, CGRect};
 use tracing::{info, trace};
 
 use super::prime::{PrimeInputs, Priming};
-use super::{Changes, Event, LayoutEvent, MenuState, Reactor, RefocusState};
+use super::{Changes, Event, FULLSCREEN_ENTRY, LayoutEvent, MenuState, Reactor, RefocusState};
 use crate::actor::app::{Quiet, Request, WindowId};
 use crate::actor::window_notify;
 use crate::actor::wm_controller::WmEvent;
@@ -187,6 +187,8 @@ pub(super) struct FocusState {
     pub(super) recheck_at: Option<Instant>,
     /// When to check anyway, if no event ends what a check waits for.
     pub(super) unsettled_at: Option<Instant>,
+    /// When a focused window that left its Space must be known to be in full screen.
+    pub(super) leaves_by: Option<Instant>,
     /// The last raise that Rift asked for, once done or cut short.
     pub(super) raised_at: Option<Instant>,
     /// The tiles put back below the floats since the last input, for which window with the
@@ -276,6 +278,7 @@ impl FocusState {
             .chain(self.stack_check())
             .chain(self.recheck_at)
             .chain(self.unsettled_at)
+            .chain(self.leaves_by)
             .chain(self.priming.iter().map(|priming| priming.until))
             .min()
     }
@@ -743,6 +746,61 @@ impl Reactor {
         self.advance_stacking(generation, false);
     }
 
+    /// Bring the windows that a switch shows in front of the old ones still held there while they
+    /// may be drawn again: the user need not wait for the old ones to leave.
+    pub(super) fn raise_over_old_windows(&mut self) {
+        let held = self.workspace_switch_manager.held_parks.iter();
+        let waiting = held.filter(|(_, held)| held.redraws() && !held.raised);
+        // Once the switch has given the keyboard to its window, which keeps it.
+        let Some((space, target, mut order)) = waiting.map(|(&space, _)| space).find_map(|space| {
+            let target = self.main_window().filter(|_| !self.blocks_stacking(space))?;
+            let order: Vec<_> = self.stacked_windows(space).collect();
+            order.contains(&target).then_some((space, target, order))
+        }) else {
+            return;
+        };
+        let held = self.workspace_switch_manager.held_parks.get_mut(&space).unwrap();
+        held.raised = true;
+        let last = order.last().copied();
+        let mut above = self.stacked_with_old(space).take_while(|&wid| Some(wid) != last);
+        let covered = above.any(|wid| self.window_in_non_active_workspace(space, wid));
+        drop(above);
+        // Raised first, the target keeps the keyboard. A window that covers it would need to go
+        // first, and one of its own app takes the keyboard for a moment when raised.
+        order.retain(|&wid| wid != target);
+        if !covered
+            || self.is_behind_another(target, space)
+            || order.iter().any(|wid| wid.pid == target.pid)
+        {
+            return;
+        }
+        order.reverse();
+        order.push(target);
+        let mut plan = FocusPlan {
+            focus_window: Some((target, None)),
+            focus_quiet: Quiet::Yes,
+            ..Default::default()
+        };
+        plan.bring_back(order);
+        self.submit_focus(plan, None);
+    }
+
+    /// The windows of the active workspace, front to back, with the old ones they come in front of.
+    fn stacked_with_old(&self, space: SpaceId) -> impl Iterator<Item = WindowId> {
+        let held = self.workspace_switch_manager.held_parks.get(&space).filter(|held| held.raised);
+        let parks = held.into_iter().flat_map(|held| &held.parks);
+        let old: HashSet<_> =
+            parks.flat_map(|(.., frames)| frames).map(|&(wid, _)| wid).collect();
+        window_server::space_window_list_for_connection(&[space.get()], 0, false)
+            .into_iter()
+            .filter_map(|id| self.windows.tracked_window_id(WindowServerId::new(id)))
+            .filter(move |&wid| {
+                old.contains(&wid)
+                    || self.windows.can_place_window(wid)
+                        && self.is_workspace_focus_candidate(space, wid)
+            })
+    }
+
     pub(super) fn blocks_stacking(&self, space: SpaceId) -> bool {
         self.focus.pending().is_some()
             || self.focus.stacking.is_some()
@@ -968,7 +1026,7 @@ impl Reactor {
         }
         let Some(space) = self.assigned_space_for_window_id(front) else { return true };
         let order: Vec<_> =
-            self.stacked_windows(space).filter(|wid| !stack.given_up.contains(wid)).collect();
+            self.stacked_with_old(space).filter(|wid| !stack.given_up.contains(wid)).collect();
         let mut expected = vec![front];
         expected.extend(stack.raised.iter().rev().filter(|&&window| window != front));
         expected.retain(|window| order.contains(window));
@@ -1140,6 +1198,18 @@ impl Reactor {
             self.advance_stacking(stack.authority.generation, true);
         } else if self.focus.stack_check().is_some_and(|at| now >= at) {
             self.step_stacking(now);
+        }
+        if self.focus.leaves_by.take_if(|at| now >= *at).is_some()
+            && let Some(space) = self.workspace_command_space().filter(|&s| self.may_be_leaving(s))
+            && self.main_window_tracker.global_frontmost()
+                == self.layout_manager.layout_engine.focused_window().map(|wid| wid.pid)
+        {
+            if self.focus.pending().is_some() || self.opening_window_has_focus(space) {
+                // Either can still come to nothing.
+                self.focus.leaves_by = Some(now + FULLSCREEN_ENTRY);
+            } else {
+                self.focus_desktop_if_active_workspace_empty(space);
+            }
         }
         let unsettled = self.focus.unsettled_at.take_if(|at| now >= *at).is_some();
         if self.focus.recheck_at.take_if(|at| now >= *at).is_some() || unsettled {

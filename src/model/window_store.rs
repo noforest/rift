@@ -46,8 +46,8 @@ struct PendingExternalMove {
 
 /// How long a window must be shown to count as drawn: Ghostty had not in 0.2 s after 2 minutes.
 const DRAW_TIME: Duration = Duration::from_secs(1);
-/// How long a hidden window keeps its contents: all did for 76 s, but not for 127 s.
-const CONTENTS_LIFETIME: Duration = Duration::from_secs(60);
+/// How long a hidden window keeps its contents: some had lost them after 14 s, none after 3 s.
+const CONTENTS_LIFETIME: Duration = Duration::from_secs(5);
 
 /// The complete reactor-owned state for one AX window identity.
 #[derive(Debug, Default)]
@@ -69,7 +69,7 @@ pub struct WindowRecord {
     opened_at: Option<Instant>,
     /// Since when its workspace is shown.
     shown_at: Option<Instant>,
-    /// When it was last known to be shown for `DRAW_TIME`.
+    /// When it was last known to be shown for `DRAW_TIME`, or in place for a whole redraw wait.
     drawn_at: Option<Instant>,
     /// The last frame its user or its app gave it while floating, or the one it had when its
     /// workspace left the floating layout.
@@ -1212,6 +1212,13 @@ impl WindowStore {
                 record.drawn_at = Some(now);
             }
             record.shown_at = shown.then(|| record.shown_at.unwrap_or(now));
+        }
+    }
+
+    /// Note that `window` had the time to draw where it is shown.
+    pub(crate) fn note_drawn(&mut self, window: WindowId, now: Instant) {
+        if let Some(record) = self.windows.get_mut(&window) {
+            record.drawn_at = Some(now);
         }
     }
 
