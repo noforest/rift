@@ -97,6 +97,14 @@ struct Sim {
     main: BTreeMap<pid_t, WindowId>,
     raising: Option<WindowId>,
     raised: Option<WindowId>,
+    /// What Rift raised or, if true, activated, and how long until the order shows it.
+    landings: Vec<(usize, WindowId, bool)>,
+    /// The key window as the order shows it: other apps raise their windows right behind.
+    placed_key: Option<WindowId>,
+    /// Its app acknowledges a raise but does nothing.
+    stuck: Option<WindowId>,
+    /// How often Rift found nothing new after 10 ms.
+    waits: usize,
     workspace: BTreeMap<WindowId, usize>,
     /// Whether each window floats when its workspace tiles the others.
     floating: BTreeMap<WindowId, bool>,
@@ -110,10 +118,13 @@ struct Sim {
     opened: u32,
     rng: Rng,
     covers_lost: usize,
+    /// How many windows Rift asked to focus or raise during the current action.
+    asked: usize,
 }
 
 impl Sim {
-    fn new() -> Sim {
+    /// A reactor that has yet to hear of any display or app.
+    fn reactor() -> (Reactor, actor::Receiver<window_notify::Request>) {
         let mode = LayoutMode::MasterStack;
         let rule = AppWorkspaceRule {
             is_resizable: Some(false),
@@ -134,6 +145,11 @@ impl Sim {
         window_server::TEST_WINDOW_AT_POINT.set(None);
         let (tx, notify) = actor::channel();
         reactor.window_notify_tx = Some(tx);
+        (reactor, notify)
+    }
+
+    fn new() -> Sim {
+        let (mut reactor, notify) = Sim::reactor();
         reactor.handle_event(space_state_event(vec![SCREEN], vec![Some(SpaceId::new(1))]));
         window_server::TEST_DESKTOP_FOCUS_DISPLAYS.take();
         Sim {
@@ -149,6 +165,10 @@ impl Sim {
             main: BTreeMap::new(),
             raising: None,
             raised: None,
+            landings: Vec::new(),
+            placed_key: None,
+            stuck: None,
+            waits: 0,
             workspace: BTreeMap::new(),
             floating: BTreeMap::new(),
             ruled: BTreeSet::new(),
@@ -159,6 +179,7 @@ impl Sim {
             opened: 0,
             rng: Rng(1),
             covers_lost: 0,
+            asked: 0,
         }
     }
 
@@ -182,6 +203,28 @@ impl Sim {
 
     fn covered_by_other_app(&self, window: WindowId) -> bool {
         self.above(window).iter().any(|w| w.pid != window.pid)
+    }
+
+    /// No tile is in front of a float, except one with the keyboard whose app raises it again
+    /// each time it gets it: macOS allows no better.
+    fn may_stay_in_front(&self, tile: WindowId) -> bool {
+        self.key == Some(tile) && tile.pid == SELF_RAISER
+    }
+
+    fn key_tile_over(&self, float: WindowId) -> bool {
+        self.above(float).into_iter().any(|w| !self.floats(w) && self.may_stay_in_front(w))
+    }
+
+    /// The windows shown, as if the tile that may stay in front was below the floats.
+    fn ruled_order(&self) -> Vec<WindowId> {
+        let mut shown = self.shown();
+        if let Some(front) = shown.first().copied().filter(|&w| !self.floats(w))
+            && self.may_stay_in_front(front)
+        {
+            let floats = shown.iter().filter(|&&w| self.floats(w)).count();
+            shown[..=floats].rotate_left(1);
+        }
+        shown
     }
 
     /// Whether the pointer can reach `window`.
@@ -228,9 +271,15 @@ impl Sim {
 
     fn make_key(&mut self, window: WindowId, raise: bool) {
         let pid = window.pid;
+        if raise {
+            // An app does what it was asked in order.
+            let earlier: Vec<_> = self.landings.extract_if(.., |l| l.1.pid == pid).collect();
+            earlier.into_iter().for_each(|landing| self.land(landing));
+        }
         let previous = self.front.replace(pid);
         let main = self.main.insert(pid, window);
         self.key = Some(window);
+        self.placed_key = Some(window);
         if raise {
             self.raise(window);
         } else if pid == SELF_RAISER && self.covered_by_other_app(window) {
@@ -248,6 +297,45 @@ impl Sim {
         if main != Some(window) {
             self.send(pid, Event::ApplicationMainWindowChanged(pid, Some(window), Quiet::No));
         }
+    }
+
+    /// The order only shows a raise some time after the call returned, never sooner than an
+    /// earlier one of the same app.
+    fn land_later(&mut self, window: WindowId, activated: bool) {
+        let same_app = self.landings.iter().filter(|l| l.1.pid == window.pid).map(|l| l.0);
+        let wait = same_app.max().unwrap_or(0).max(1 + self.rng.below(12));
+        self.landings.push((wait, window, activated));
+    }
+
+    fn land(&mut self, (_, window, activated): (usize, WindowId, bool)) {
+        let active = self.front == Some(window.pid);
+        // An app that is no longer active by then does not come in front at all.
+        if !self.order.contains(&window) || activated && !active {
+            return;
+        }
+        self.raise(window);
+        if activated {
+            self.placed_key = Some(window);
+        }
+        let key = self.placed_key.filter(|_| !active);
+        if let Some(at) = self.order.iter().position(|&w| Some(w) == key) {
+            self.order[..=at].rotate_left(1);
+            self.reorder();
+        }
+        // macOS does not always tell.
+        if self.rng.below(4) == 0 {
+            let id = WindowServerId::new(window.idx.get());
+            self.events
+                .retain(|(_, e)| !matches!(e, Event::WindowServerReordered(w) if *w == id));
+        }
+    }
+
+    /// Focus `window` for Rift, which puts it in front later.
+    fn activate(&mut self, window: WindowId) {
+        let (raising, placed_key) = (self.raising, self.placed_key);
+        self.make_key(window, false);
+        (self.raising, self.placed_key) = (raising, placed_key);
+        self.land_later(window, true);
     }
 
     /// Do what Rift asked for. The events that follow wait.
@@ -273,6 +361,11 @@ impl Sim {
             requests.extend(std::iter::from_fn(|| Some((pid, rx.try_recv().ok()?.1))));
         }
         for (pid, request) in requests {
+            self.asked += match &request {
+                Request::Focus(..) => 1,
+                Request::Stack(windows, _) => windows.len(),
+                _ => 0,
+            };
             match request {
                 Request::Focus(window, authority, mode) if authority.is_current() => {
                     use focus::{FocusExecution, FocusMode};
@@ -285,11 +378,11 @@ impl Sim {
                             FocusExecution::NativeOnly
                         }
                         FocusMode::NativeFirst => {
-                            self.make_key(window, true);
+                            self.activate(window);
                             FocusExecution::NativeOnly
                         }
                         FocusMode::Raise => {
-                            self.make_key(window, true);
+                            self.activate(window);
                             FocusExecution::Issued
                         }
                     };
@@ -297,8 +390,11 @@ impl Sim {
                 }
                 Request::Stack(windows, authority) => {
                     for window in windows {
-                        if self.order.contains(&window) && authority.try_issue() {
-                            self.raise(window);
+                        if self.order.contains(&window)
+                            && authority.try_issue()
+                            && self.stuck != Some(window)
+                        {
+                            self.land_later(window, false);
                         }
                     }
                     if authority.is_current() {
@@ -329,11 +425,31 @@ impl Sim {
         }
     }
 
-    /// Deliver everything. Events only keep their order within a thread.
+    /// Deliver everything, then again each time Rift waits for.
     fn settle(&mut self) -> Result<(), String> {
+        for _ in 0..100 {
+            self.deliver()?;
+            let focus = &self.reactor.focus;
+            let Some(at) = focus.recheck_at.or(focus.unsettled_at) else { return Ok(()) };
+            self.reactor.expire_focus(at);
+        }
+        Err("R0 Rift never stops waiting".into())
+    }
+
+    /// Deliver everything at once. Events only keep their order within a thread.
+    fn deliver(&mut self) -> Result<(), String> {
         for _ in 0..5000 {
             self.obey();
-            if !self.events.is_empty() {
+            for landing in &mut self.landings {
+                landing.0 -= usize::from(landing.0 > 0);
+            }
+            let next = (0..self.landings.len()).min_by_key(|&at| self.landings[at].0);
+            if let Some(at) =
+                next.filter(|&at| self.landings[at].0 == 0 || self.events.is_empty())
+            {
+                let landing = self.landings.remove(at);
+                self.land(landing);
+            } else if !self.events.is_empty() {
                 let picked = self.rng.below(self.events.len());
                 let thread = self.events[picked].0;
                 let first = self.events.iter().position(|e| e.0 == thread).unwrap();
@@ -345,6 +461,9 @@ impl Sim {
                     self.raised = Some(window);
                     self.raise(window);
                 }
+            } else if let Some(at) = self.reactor.focus.stack_check() {
+                self.waits += 1;
+                self.reactor.expire_focus(at);
             } else {
                 return Ok(());
             }
@@ -363,6 +482,7 @@ impl Sim {
         self.reactor.handle_event(Event::FocusInput);
         self.reactor.focus.resting_at = resting_at;
         self.reactor.focus.input_at = None;
+        self.reactor.focus.raised_at = None;
         let long_ago = Instant::now().checked_sub(Duration::from_secs(60));
         self.reactor.main_window_tracker.frontmost_since = long_ago;
         for &window in &self.order {
@@ -457,7 +577,53 @@ impl Sim {
         window
     }
 
-    fn close(&mut self, window: WindowId) {
+    /// Rift starts again and hears of the display, the apps and the focus in any order.
+    fn restart(&mut self) {
+        self.events.clear();
+        (self.reactor, self.notify) = Sim::reactor();
+        self.reorder();
+        const SPACES: pid_t = -3;
+        self.send(SPACES, space_state_event(vec![SCREEN], vec![Some(SpaceId::new(1))]));
+        for pid in self.requests.keys().copied().collect::<Vec<_>>() {
+            let (tx, rx) = actor::channel();
+            self.requests.insert(pid, rx);
+            let windows = self.order.iter().copied().filter(|w| w.pid == pid);
+            let (visible_windows, window_server_info) = windows
+                .map(|window| {
+                    let (id, frame) = (WindowServerId::new(window.idx.get()), self.frame(window));
+                    let mut info = make_window_info(frame, Some(id), "Window", None);
+                    info.is_resizable = !self.floating[&window];
+                    let zero = CGSize::ZERO;
+                    ((window, info), WindowServerInfo {
+                        id,
+                        pid,
+                        layer: 0,
+                        frame,
+                        min_frame: zero,
+                        max_frame: zero,
+                        attributes: Default::default(),
+                    })
+                })
+                .unzip();
+            self.send(pid, Event::ApplicationLaunched {
+                pid,
+                info: AppInfo {
+                    bundle_id: Some(format!("com.testapp{pid}")),
+                    localized_name: Some(format!("TestApp{pid}")),
+                },
+                handle: AppThreadHandle::new_for_test(tx),
+                is_frontmost: self.front == Some(pid),
+                main_window: self.main.get(&pid).copied(),
+                visible_windows,
+                window_server_info,
+            });
+        }
+        self.send(WM, Event::ApplicationGloballyActivated(self.front.unwrap()));
+        self.sample();
+    }
+
+    /// `activated` is the window of another app that macOS brings forward if its app has no other.
+    fn close(&mut self, window: WindowId, activated: Option<WindowId>) {
         let id = WindowServerId::new(window.idx.get());
         window_server::set_window_ordered_in_override(id, Some(false));
         self.order.retain(|&w| w != window);
@@ -478,6 +644,8 @@ impl Sim {
             // macOS stays in the app, even for a window on a hidden workspace.
             if let Some(next) = next {
                 self.make_key(next, false);
+            } else if let Some(next) = activated {
+                self.make_key(next, true);
             }
         }
         self.sample();
@@ -486,7 +654,9 @@ impl Sim {
     fn play(&mut self, step: Step) -> Result<(), String> {
         self.rng = Rng(step.salt | 1);
         self.raised = None;
+        self.asked = 0;
         let (before, key, settled) = (self.shown(), self.key, self.settled);
+        let in_front = before.iter().any(|&w| self.floats(w) && self.key_tile_over(w));
         let pick = |n: usize| (!before.is_empty()).then(|| before[n % before.len()]);
         let focused = self.reactor.layout_manager.layout_engine.focused_window();
         let focused = focused.filter(|w| before.contains(w));
@@ -562,7 +732,9 @@ impl Sim {
             Open(floating, app) => target = Some(self.open(floating, app)),
             Close(n) => {
                 let Some(window) = pick(n) else { return Ok(()) };
-                self.close(window);
+                let others: Vec<_> = before.iter().filter(|w| w.pid != window.pid).collect();
+                let activated = others.get(self.rng.below(before.len() + 1)).map(|&&w| w);
+                self.close(window, activated);
             }
         }
         self.settled = !step.late;
@@ -575,11 +747,18 @@ impl Sim {
             return Ok(());
         }
         self.settle()?;
+        // The action itself, then two repairs at most.
+        let most = 3 * (self.shown().len() + 3);
+        if settled && self.asked > most {
+            return Err(format!("R0 {} raises and focuses, more than {most}", self.asked));
+        }
         self.pause()?;
         // Either of two actions that close can win, but Rift must agree with macOS.
         if race {
             target = None;
         }
+        // Rift was also putting back a tile that was allowed in front until then.
+        let settled = settled && !(self.raised.is_some() && in_front);
         // An app raised its window on its first covered hover. Rift only learns it then: it puts
         // the covers back, and the front one gets the focus as on later hovers.
         if let (Hover(_), Some(window)) = (step.action, self.raised) {
@@ -663,15 +842,11 @@ impl Sim {
                 ));
             }
         }
-        // A focused tile stays below the floats. Raising a float of its own app takes the focus,
-        // and giving it back makes some apps raise the tile again: macOS allows no better there.
-        if let Some(tile) = self.key.filter(|&key| settled && !self.floats(key))
-            && !(tile.pid == SELF_RAISER
-                && shown.iter().any(|&w| w.pid == tile.pid && self.floats(w)))
-            && let Some(float) =
-                shown.iter().find(|&&w| self.floats(w) && self.above(w).contains(&tile))
-        {
-            return Err(format!("{rule} tile {tile:?} is in front of the float {float:?}"));
+        for &float in shown.iter().filter(|&&w| self.floats(w)) {
+            let mut above = self.above(float).into_iter();
+            if let Some(tile) = above.find(|&w| !self.floats(w) && !self.may_stay_in_front(w)) {
+                return Err(format!("{rule} tile {tile:?} is in front of the float {float:?}"));
+            }
         }
         // macOS allows no better when an app raises itself after the rest.
         if self.raised.is_some() && !(settled && matches!(action, Hover(_))) {
@@ -707,18 +882,12 @@ impl Sim {
             _ if !settled => return Ok(()),
             _ => before,
         };
-        // A new tile, or one that an input or a command picks, puts the floats back over the tiles.
-        // So does leaving the floating layout, where they were all alike.
-        let new_tile = matches!(
-            action,
-            Open(..) | ToggleFloat | Next | Prev | Click(_) | Activate(_)
-        ) && target.is_some_and(|target| !self.floats(target))
-            || matches!(action, Layout(_)) && !floating_layout;
         let place = |window| expected.iter().position(|&w| w == window && chosen != Some(w));
         for &window in &shown {
             for front in self.above(window) {
                 if place(front).zip(place(window)).is_some_and(|(front, back)| front > back)
-                    && !(new_tile && self.floats(front) && !self.floats(window))
+                    // Whatever happened, the floats come back over the tiles.
+                    && !(self.floats(front) && !self.floats(window))
                 {
                     let rule = if rule == "R1" { "R2" } else { rule };
                     return Err(format!("{rule} order changed: {front:?} came over {window:?}"));
@@ -785,9 +954,9 @@ fn a_new_tile_opens_below_the_floats_and_keeps_the_focus() {
     for app in [0, 1] {
         for salt in 1..20 {
             let sim = play(salt, &[Open(true, 0), Open(true, 1), Open(false, app)]);
-            let order: Vec<_> = sim.shown().iter().map(|window| window.idx.get()).collect();
+            let order: Vec<_> = sim.ruled_order().iter().map(|window| window.idx.get()).collect();
             assert_eq!(order, [2, 1, 3]);
-            assert_eq!(sim.raised, None, "focused again, the tile's app raised it");
+            assert_eq!(sim.key.unwrap().idx.get(), 3);
         }
     }
 }
@@ -812,6 +981,8 @@ fn next_and_prev_reach_every_window_and_only_reorder_the_floats() {
             // The floats take turns in any order, as long as it stays the same.
             let mut cycle = Vec::new();
             let mut order: Vec<_> = sim.shown().into_iter().map(id).collect();
+            // The same if the float of the last command, left too soon, never came in front.
+            let mut without = order.clone();
             for step in 0..14 {
                 let action = if step < 7 { Next } else { Prev };
                 // In a hurry, every other command comes before macOS reports the previous one.
@@ -824,14 +995,24 @@ fn next_and_prev_reach_every_window_and_only_reorder_the_floats() {
                 if step < 3 {
                     cycle.push(focused);
                 }
-                if !tiles.contains(&focused) {
-                    order.retain(|&window| window != focused);
-                    order.insert(0, focused);
+                if late {
+                    without.clone_from(&order);
                 }
-                let mut shown: Vec<_> = sim.shown().into_iter().map(id).collect();
+                let raised = !tiles.contains(&focused);
+                for order in [Some(&mut order), Some(&mut without).filter(|_| !late)] {
+                    if let Some(order) = order.filter(|_| raised) {
+                        order.retain(|&window| window != focused);
+                        order.insert(0, focused);
+                    }
+                }
+                let mut shown: Vec<_> = sim.ruled_order().into_iter().map(id).collect();
                 // Tiles side by side have no visible order.
                 shown[3 - tiles.len()..].sort();
                 order[3 - tiles.len()..].sort();
+                without[3 - tiles.len()..].sort();
+                if !late && shown == without {
+                    order.clone_from(&without);
+                }
                 let key = sim.key.map(id);
                 if result.is_err()
                     || again
@@ -856,13 +1037,17 @@ fn a_tile_stays_below_the_floats_when_clicked_or_back_on_screen() {
     // In the second case, the tile's app raises it once it is key.
     for opened in [[false, true, true], [true, false, true]] {
         let open = opened.map(|floating| Open(floating, 0));
-        for end in [&[Click(2)][..], &[Click(2), Switch(1), Switch(0)], &[Click(2), Hover(0)]] {
+        // The front float, which the pointer cannot reach behind a tile allowed in front.
+        let back = if opened[1] { Hover(0) } else { Activate(1) };
+        for end in [&[Click(2)][..], &[Click(2), Switch(1), Switch(0)], &[Click(2), back]] {
             for salt in 1..20 {
-                let before = play(salt, &open).shown();
+                let before = play(salt, &open).ruled_order();
                 let sim = play(salt, &[&open[..], end].concat());
-                assert_eq!(sim.shown(), before, "{opened:?}, {end:?}, salt {salt}");
-                let hovered = matches!(end.last(), Some(Hover(_)));
-                assert_eq!(sim.key, Some(before[if hovered { 0 } else { 2 }]));
+                let left = matches!(end.last(), Some(Hover(_) | Activate(_)));
+                assert_eq!(sim.ruled_order(), before, "{opened:?}, {end:?}, salt {salt}");
+                // Only while it has the keyboard.
+                assert!(!left || sim.shown() == before, "{opened:?}, salt {salt}");
+                assert_eq!(sim.key, Some(before[if left { 0 } else { 2 }]));
             }
         }
     }
@@ -918,9 +1103,7 @@ fn a_float_of_the_clicked_tile_s_app_comes_back_on_release() {
         assert!(submitted.try_recv().is_err(), "salt {salt}: focus moved during the press");
         assert_eq!((sim.shown(), sim.key), (vec![tile, float], Some(tile)));
         if long_press {
-            for (_, at) in &mut sim.reactor.focus.tiles_opened {
-                *at = at.checked_sub(Duration::from_secs(60)).unwrap();
-            }
+            sim.reactor.focus.input_at = Instant::now().checked_sub(Duration::from_secs(60));
         }
 
         TEST_MOUSE_STATE.set(Some(state));
@@ -937,7 +1120,7 @@ fn a_float_of_the_clicked_tile_s_app_comes_back_on_release() {
 }
 
 #[test]
-fn a_new_tile_stays_in_front_while_a_menu_is_open_or_once_another_window_has_focus() {
+fn a_new_tile_goes_below_the_floats_once_a_menu_closes_or_another_window_has_focus() {
     for case in ["menu", "moved on"] {
         // Whether Rift raises the float depends on the order of the events, thus on the salt.
         let mut sim = play(6, &[Open(true, 0)]);
@@ -950,8 +1133,13 @@ fn a_new_tile_stays_in_front_while_a_menu_is_open_or_once_another_window_has_foc
             sim.make_key(float, false);
         }
         sim.settle().unwrap();
+        if case == "menu" {
+            assert_eq!((sim.shown(), sim.key), (vec![tile, float], Some(tile)));
+            sim.reactor.handle_loop_event(Event::MenuClosed(FIRST_PID + 1));
+            sim.settle().unwrap();
+        }
         window_server::set_space_window_list_for_connection_override(None);
-        assert_eq!(sim.shown(), [tile, float], "{case}");
+        assert_eq!(if case == "menu" { sim.ruled_order() } else { sim.shown() }, [float, tile]);
         assert_eq!(sim.key, Some(if case == "menu" { tile } else { float }), "{case}");
     }
 }
@@ -990,7 +1178,7 @@ fn floats_stay_floats_and_in_front_after_the_floating_layout() {
         &[float, tile, floating, Click(1), Click(1), tiled],
     ] {
         let sim = play(1, actions);
-        let shown = sim.shown();
+        let shown = sim.ruled_order();
         let first_tile = shown.iter().position(|w| !sim.floating[w]).unwrap_or(shown.len());
         assert!(shown[first_tile..].iter().all(|w| !sim.floating[w]), "{actions:?}: {shown:?}");
     }
@@ -1025,12 +1213,12 @@ fn plays(actions: &[(Action, bool)]) -> Sim {
 
 #[test]
 fn a_hover_during_a_command_focuses_once_the_command_is_done() {
-    // The pointer stops on the second window before macOS confirms the command.
+    // The pointer stops on the second window, still in front, before macOS confirms the command.
     let sim = plays(&[
         (Open(false, 0), false),
         (Open(false, 1), false),
         (Prev, true),
-        (Hover(1), false),
+        (Hover(0), false),
     ]);
     assert_eq!(sim.key, Some(WindowId::new(FIRST_PID, 2)));
 }
@@ -1184,7 +1372,7 @@ fn a_window_that_closes_as_it_opens_gives_focus_back() {
     // Its focus never reaches the layout.
     let kept = LayoutEvent::WindowFocused(SpaceId::new(1), first.unwrap());
     sim.reactor.handle_test_layout_event(kept);
-    sim.close(opened);
+    sim.close(opened, None);
     sim.settle().unwrap();
     window_server::set_space_window_list_for_connection_override(None);
     assert_eq!((sim.key, sim.reactor.main_window()), (first, first));
@@ -1203,7 +1391,7 @@ fn a_tile_whose_app_reports_it_late_opens_below_the_floats() {
     sim.reactor.windows.note_opened(tile, long_ago);
     sim.settle().unwrap();
     window_server::set_space_window_list_for_connection_override(None);
-    assert_eq!((sim.shown(), sim.key), (vec![float, tile], Some(tile)));
+    assert_eq!((sim.ruled_order(), sim.key), (vec![float, tile], Some(tile)));
 }
 
 #[test]
@@ -1286,4 +1474,558 @@ fn random_actions_keep_focus_order_and_places() {
         })
         .collect();
     assert!(report.is_empty(), "{} broken:\n{}", report.len(), report.join("\n"));
+}
+
+/// Play `actions`, keeping the order that macOS tells Rift.
+fn reach(salt: u32, actions: &[Action]) -> Sim {
+    let mut sim = play(salt, actions);
+    sim.rng = Rng(salt);
+    sim.reorder();
+    sim
+}
+
+fn floats_are_in_front(sim: &Sim) -> bool {
+    let shown = sim.shown();
+    let tile = shown.iter().position(|&w| !sim.floats(w)).unwrap_or(shown.len());
+    shown[tile..].iter().all(|&w| !sim.floats(w))
+}
+
+/// Tiles 1 and 4, floats 2 and 3, each of its own app.
+const TWO_AND_TWO: [Action; 4] = [Open(false, 0), Open(true, 0), Open(true, 0), Open(false, 0)];
+
+fn failures(mut case: impl FnMut(u32) -> Sim) -> Vec<String> {
+    let mut failures = Vec::new();
+    for salt in 1..20 {
+        let sim = case(salt);
+        if !floats_are_in_front(&sim) {
+            let ids: Vec<_> = sim.shown().iter().map(|w| (w.idx.get(), sim.floats(*w))).collect();
+            failures.push(format!("salt {salt}: (window, floats) {ids:?}, key {:?}", sim.key));
+        }
+    }
+    window_server::set_space_window_list_for_connection_override(None);
+    failures
+}
+
+#[test]
+fn a_tile_that_macos_activates_when_a_float_quits_goes_below_the_floats() {
+    // The last app used before the float was a tile: macOS activates it, which raises its window.
+    let result = failures(|salt| {
+        let mut sim = reach(salt, &[&TWO_AND_TWO[..], &[Open(true, 0)]].concat());
+        let shown = sim.shown();
+        let tile = *shown.iter().find(|w| w.idx.get() == 4).unwrap();
+        sim.close(shown[0], Some(tile));
+        sim.settle().unwrap();
+        sim
+    });
+    assert!(result.is_empty(), "{}", result.join("\n"));
+}
+
+#[test]
+fn a_tile_in_front_when_rift_starts_goes_below_the_floats() {
+    for salt in 1..60 {
+        let mut sim = reach(salt, &TWO_AND_TWO);
+        let tile = *sim.shown().iter().find(|w| w.idx.get() == 4).unwrap();
+        // Rift stopped before it could put it back.
+        sim.make_key(tile, true);
+        sim.restart();
+        sim.settle().unwrap();
+        window_server::set_space_window_list_for_connection_override(None);
+        let focused = sim.reactor.layout_manager.layout_engine.focused_window();
+        assert_eq!(focused, sim.key, "salt {salt}");
+        for float in sim.shown().into_iter().filter(|&w| sim.floats(w)) {
+            assert!(sim.above(float).into_iter().all(|w| sim.floats(w)), "salt {salt}");
+        }
+    }
+}
+
+/// Bring tile 4, or a float, to the front of the floating layout, then tile the workspace again.
+fn leaves_floating_layout(salt: u32, tile: bool) -> Sim {
+    let mut sim = reach(salt, &TWO_AND_TWO);
+    let layout = |mode| LayoutCommand::SetWorkspaceLayout { workspace: None, mode };
+    sim.command(layout(LayoutMode::Floating));
+    sim.settle().unwrap();
+    sim.pause().unwrap();
+    // A whole turn first, so that every window was in front once.
+    for step in 0..12 {
+        if step >= 4 && (sim.key.unwrap().idx.get() == if tile { 4 } else { 3 }) {
+            break;
+        }
+        sim.command(LayoutCommand::NextWindow);
+        sim.settle().unwrap();
+        sim.pause().unwrap();
+    }
+    assert_eq!(sim.shown()[0].idx.get(), if tile { 4 } else { 3 });
+    sim.command(layout(LayoutMode::MasterStack));
+    sim
+}
+
+#[test]
+fn a_tile_goes_below_the_floats_in_one_pass_after_the_floating_layout() {
+    // Tile 1 and three floats, each of its own app.
+    let actions = [Open(false, 0), Open(true, 0), Open(true, 0), Open(true, 0)];
+    let result = failures(|salt| {
+        let mut sim = reach(salt, &actions);
+        let layout = |mode| LayoutCommand::SetWorkspaceLayout { workspace: None, mode };
+        sim.command(layout(LayoutMode::Floating));
+        sim.settle().unwrap();
+        sim.pause().unwrap();
+        let tile = *sim.shown().iter().find(|w| w.idx.get() == 1).unwrap();
+        sim.make_key(tile, true);
+        sim.settle().unwrap();
+        sim.pause().unwrap();
+        sim.asked = 0;
+        sim.command(layout(LayoutMode::MasterStack));
+        sim.deliver().unwrap();
+        // The top float to activate, the others to raise, then the tile to focus.
+        assert_eq!((sim.key, sim.asked), (Some(tile), 4), "salt {salt}: {:?}", sim.shown());
+        sim
+    });
+    assert!(result.is_empty(), "{}", result.join("\n"));
+}
+
+#[test]
+fn a_repair_waits_for_its_front_float_before_it_moves_the_keyboard_again() {
+    let result = failures(|salt| {
+        let mut sim = reach(salt, &TWO_AND_TWO);
+        let tile = *sim.shown().iter().find(|w| w.idx.get() == 4).unwrap();
+        sim.make_key(tile, true);
+        sim.asked = 0;
+        sim.settle().unwrap();
+        assert_eq!((sim.key, sim.asked), (Some(tile), 3), "salt {salt}: {:?}", sim.shown());
+        sim
+    });
+    assert!(result.is_empty(), "{}", result.join("\n"));
+}
+
+#[test]
+fn a_float_whose_app_ignores_the_raise_only_costs_its_own_step() {
+    for salt in 1..20 {
+        // Tile 1, then floats: the lowest one ignores Rift.
+        let actions = [Open(false, 0), Open(true, 0), Open(true, 0), Open(true, 0)];
+        let mut sim = reach(salt, &actions);
+        let [top, middle, low, tile] = sim.shown()[..] else { panic!() };
+        sim.stuck = Some(low);
+        sim.make_key(tile, true);
+        sim.deliver().unwrap();
+        window_server::set_space_window_list_for_connection_override(None);
+        assert_eq!((sim.shown(), sim.key), (vec![top, middle, tile, low], Some(tile)));
+        // One step of 250 ms.
+        assert!(sim.waits <= 30, "salt {salt}: {}", sim.waits);
+    }
+}
+
+#[test]
+fn a_front_float_that_closes_as_it_is_activated_does_not_hold_the_repair() {
+    let result = failures(|salt| {
+        let mut sim = reach(salt, &TWO_AND_TWO);
+        let [top, _, tile, _] = sim.shown()[..] else { panic!() };
+        sim.make_key(tile, true);
+        while sim.reactor.focus.stacking.is_none() {
+            sim.obey();
+            let (_, event) = sim.events.remove(0);
+            sim.reactor.handle_loop_event(event);
+        }
+        // Its app has yet to get the request.
+        sim.close(top, None);
+        sim.waits = 0;
+        sim.settle().unwrap();
+        assert!(sim.waits < 5, "salt {salt}: {}", sim.waits);
+        assert_eq!(sim.key, Some(tile), "salt {salt}");
+        sim
+    });
+    assert!(result.is_empty(), "{}", result.join("\n"));
+}
+
+#[test]
+fn a_tile_in_front_of_the_floating_layout_goes_below_the_floats_of_background_apps() {
+    for tile in [false, true] {
+        let result = failures(|salt| {
+            let mut sim = leaves_floating_layout(salt, tile);
+            sim.settle().unwrap();
+            sim
+        });
+        assert!(result.is_empty(), "tile in front: {tile}\n{}", result.join("\n"));
+    }
+}
+
+#[test]
+fn a_new_tile_opens_below_the_floats_of_background_apps() {
+    let result = failures(|salt| {
+        let mut sim = reach(salt, &TWO_AND_TWO[..3]);
+        sim.open(false, 0);
+        sim.settle().unwrap();
+        sim
+    });
+    assert!(result.is_empty(), "{}", result.join("\n"));
+}
+
+#[test]
+fn floats_of_a_slow_app_still_come_back_over_the_tiles() {
+    let result = failures(|salt| {
+        let mut sim = leaves_floating_layout(salt, true);
+        // The first app answers after the 250 ms that all the raises share.
+        sim.reactor.expire_focus(Instant::now() + Duration::from_millis(300));
+        sim.settle().unwrap();
+        sim.pause().unwrap();
+        sim
+    });
+    assert!(result.is_empty(), "{}", result.join("\n"));
+}
+
+#[test]
+fn a_new_tile_that_its_app_raises_again_goes_back_below_the_floats() {
+    let result = failures(|salt| {
+        let mut sim = reach(salt, &TWO_AND_TWO[..3]);
+        let tile = sim.open(false, 0);
+        sim.settle().unwrap();
+        sim.raise(tile);
+        sim.settle().unwrap();
+        sim
+    });
+    assert!(result.is_empty(), "{}", result.join("\n"));
+}
+
+#[test]
+fn a_hover_while_a_tile_opens_does_not_leave_it_over_the_floats() {
+    let mut hovers = 0;
+    let mut result = Vec::new();
+    for delivered in 0..20 {
+        result.extend(failures(|salt| {
+            let mut sim = reach(salt, &TWO_AND_TWO[..3]);
+            let other = *sim.shown().last().unwrap();
+            sim.open(false, 0);
+            for _ in 0..delivered {
+                sim.obey();
+                if !sim.events.is_empty() {
+                    let (_, event) = sim.events.remove(0);
+                    sim.reactor.handle_loop_event(event);
+                }
+            }
+            if sim.reachable(other) {
+                hovers += 1;
+                sim.hover(other);
+            }
+            sim.settle().unwrap();
+            sim.pause().unwrap();
+            sim
+        }).into_iter().take(1).map(|error| format!("after {delivered} events, {error}")));
+    }
+    assert!(hovers > 0);
+    assert!(result.is_empty(), "{}", result.join("\n"));
+}
+
+#[test]
+fn actions_that_find_the_right_order_ask_for_nothing_more() {
+    // Every tile and float overlap.
+    let mut sim = reach(1, &[&TWO_AND_TWO[..], &[Open(false, 0), Switch(1), Switch(0)]].concat());
+    assert!(floats_are_in_front(&sim));
+    let (plans, mut submitted) = actor::channel();
+    sim.reactor.focus_plans = Some(plans);
+    let hover = |sim: &mut Sim| {
+        let others = sim.shown().into_iter().rev().filter(|&w| Some(w) != sim.key);
+        let window = others.into_iter().find(|&w| sim.reachable(w)).unwrap();
+        sim.hover(window);
+    };
+    let next = |sim: &mut Sim| sim.command(LayoutCommand::NextWindow);
+    let switch = |sim: &mut Sim| {
+        sim.active = 1 - sim.active;
+        sim.command(LayoutCommand::SwitchToWorkspace(sim.active));
+    };
+    let actions: [(&str, &dyn Fn(&mut Sim), usize); 6] = [
+        ("hover", &hover, 1),
+        ("next", &next, 1),
+        ("next", &next, 1),
+        ("next", &next, 1),
+        // An empty workspace gives the keyboard to the desktop.
+        ("leave", &switch, 0),
+        ("return", &switch, 1),
+    ];
+    for (name, action, expected) in actions {
+        action(&mut sim);
+        sim.settle().unwrap();
+        let plans: Vec<_> = std::iter::from_fn(|| submitted.try_recv().ok()).collect();
+        assert_eq!(plans.len(), expected, "{name}: {plans:?}");
+        assert!(plans.iter().all(|(_, plan)| plan.raise_windows.is_empty()), "{name}: {plans:?}");
+        assert!(floats_are_in_front(&sim), "{name}");
+    }
+    window_server::set_space_window_list_for_connection_override(None);
+}
+
+#[test]
+fn an_input_during_a_repair_wins_or_gives_the_keyboard_back() {
+    for (salt, moves_on) in (1..20).flat_map(|salt| [(salt, false), (salt, true)]) {
+        let mut sim = reach(salt, &TWO_AND_TWO);
+        let [top, .., tile, other] = sim.shown()[..] else { panic!() };
+        sim.reactor.handle_loop_event(Event::FocusInput);
+        sim.reactor.focus.input_at = None;
+        sim.raise(tile);
+        // Until the top float has the keyboard.
+        while sim.key != Some(top) {
+            sim.obey();
+            if !sim.events.is_empty() {
+                let (_, event) = sim.events.remove(0);
+                sim.reactor.handle_loop_event(event);
+            } else {
+                sim.reactor.expire_focus(sim.reactor.focus.recheck_at.unwrap());
+            }
+        }
+        window_server::TEST_WINDOW_AT_POINT.set(None);
+        sim.reactor.handle_loop_event(Event::FocusInput);
+        if moves_on {
+            // It comes after what is left of the repair.
+            while !sim.events.is_empty() {
+                let (_, event) = sim.events.remove(0);
+                sim.reactor.handle_loop_event(event);
+                sim.obey();
+            }
+            assert_eq!(sim.key, Some(top), "salt {salt}: the input may focus another window");
+            sim.make_key(other, true);
+        }
+        sim.settle().unwrap();
+        window_server::set_space_window_list_for_connection_override(None);
+        assert!(floats_are_in_front(&sim), "salt {salt}, {moves_on}: {:?}", sim.shown());
+        assert_eq!(sim.key, Some(if moves_on { other } else { tile }), "salt {salt}");
+    }
+}
+
+#[test]
+fn a_tile_that_its_app_raises_only_stays_in_front_while_it_has_the_keyboard() {
+    for salt in 1..20 {
+        // The second app raises its window once it is key.
+        let mut sim = play(salt, &[Open(true, 0), Open(false, 0), Open(true, 0)]);
+        sim.reorder();
+        let [high, low, tile] = sim.shown()[..] else { panic!() };
+        sim.asked = 0;
+        sim.reactor.handle_loop_event(Event::FocusInput);
+        sim.make_key(tile, true);
+        sim.settle().unwrap();
+        assert_eq!((sim.shown(), sim.key), (vec![tile, high, low], Some(tile)), "salt {salt}");
+        // Two repairs, of a float to activate, another to raise and the tile to focus.
+        assert_eq!(sim.asked, 6, "salt {salt}");
+        // Typing or the app itself does not start them again.
+        sim.reactor.handle_loop_event(Event::KeyboardInput);
+        sim.raise(tile);
+        sim.settle().unwrap();
+        assert_eq!(sim.asked, 6, "salt {salt}");
+        assert!(sim.reactor.focus.self_raise_watch.is_none());
+        // Nor does time alone, but the app raising it again later does, twice at most.
+        age_repairs(&mut sim);
+        sim.reactor.expire_focus(Instant::now());
+        sim.settle().unwrap();
+        assert_eq!(sim.asked, 6, "salt {salt}");
+        sim.raise(tile);
+        sim.settle().unwrap();
+        assert_eq!(sim.asked, 12, "salt {salt}");
+
+        sim.make_key(low, false);
+        sim.settle().unwrap();
+        window_server::set_space_window_list_for_connection_override(None);
+        assert_eq!((sim.shown(), sim.key), (vec![high, low, tile], Some(low)), "salt {salt}");
+    }
+}
+
+/// As if the last repairs were more than 3 s ago.
+fn age_repairs(sim: &mut Sim) {
+    for (_, at) in sim.reactor.focus.repairs.values_mut() {
+        *at -= Duration::from_secs(4);
+    }
+}
+
+#[test]
+fn a_tile_activated_outside_rift_goes_below_the_floats_every_time() {
+    for salt in 1..20 {
+        let mut sim = reach(salt, &TWO_AND_TWO);
+        let [.., tile, other] = sim.shown()[..] else { panic!() };
+        for round in 1..=4 {
+            sim.hover(other);
+            sim.settle().unwrap();
+            assert_eq!(sim.key, Some(other), "salt {salt}, round {round}");
+            age_repairs(&mut sim);
+            sim.make_key(tile, true);
+            sim.settle().unwrap();
+            assert!(floats_are_in_front(&sim), "salt {salt}, round {round}: {:?}", sim.shown());
+            assert_eq!(sim.key, Some(tile), "salt {salt}, round {round}");
+        }
+        window_server::set_space_window_list_for_connection_override(None);
+    }
+}
+
+/// Press or release the left button on `window`, which macOS raises.
+fn press(sim: &mut Sim, window: WindowId) {
+    window_server::TEST_WINDOW_AT_POINT.set(Some(WindowServerId::new(window.idx.get())));
+    sim.reactor.handle_loop_event(Event::FocusInput);
+    sim.make_key(window, true);
+    sim.deliver().unwrap();
+}
+
+fn release(sim: &mut Sim) {
+    let up = Event::MouseUp(crate::actor::drag::MouseButton::Left);
+    sim.reactor.handle_loop_event(up);
+    sim.deliver().unwrap();
+}
+
+#[test]
+fn a_clicked_tile_only_goes_below_the_floats_once_no_double_click_can_follow() {
+    for (salt, double) in (1..20).flat_map(|salt| [(salt, false), (salt, true)]) {
+        let mut sim = reach(salt, &TWO_AND_TWO);
+        let tile = *sim.shown().iter().find(|w| w.idx.get() == 4).unwrap();
+        sim.asked = 0;
+        press(&mut sim, tile);
+        release(&mut sim);
+        let first = sim.reactor.focus.recheck_at.expect("the repair must wait for the timer");
+        assert!(first > Instant::now() + Duration::from_millis(400));
+        sim.reactor.expire_focus(first - Duration::from_millis(1));
+        sim.deliver().unwrap();
+        if double {
+            press(&mut sim, tile);
+            // The time that the first click asked for.
+            sim.reactor.expire_focus(first);
+            sim.deliver().unwrap();
+            release(&mut sim);
+            assert!(sim.reactor.focus.recheck_at.unwrap() > first);
+        }
+        assert_eq!((sim.asked, sim.key), (0, Some(tile)), "salt {salt}, double: {double}");
+        sim.settle().unwrap();
+        window_server::set_space_window_list_for_connection_override(None);
+        assert!(floats_are_in_front(&sim), "salt {salt}, double: {double}");
+        assert_eq!(sim.key, Some(tile), "salt {salt}, double: {double}");
+    }
+}
+
+#[test]
+fn a_new_tile_waits_for_the_end_of_the_typing_to_go_below_the_floats() {
+    for salt in 1..20 {
+        let mut sim = reach(salt, &TWO_AND_TWO[..3]);
+        sim.asked = 0;
+        sim.reactor.handle_loop_event(Event::KeyboardInput);
+        let tile = sim.open(false, 0);
+        sim.deliver().unwrap();
+        let first = sim.reactor.focus.recheck_at.unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        sim.reactor.handle_loop_event(Event::KeyboardInput);
+        let typed = Instant::now();
+        sim.reactor.expire_focus(first);
+        sim.deliver().unwrap();
+        let next = sim.reactor.focus.recheck_at.unwrap();
+        assert!(next > first && next <= typed + Duration::from_millis(300));
+        assert_eq!((sim.asked, sim.key), (0, Some(tile)), "salt {salt}");
+        sim.settle().unwrap();
+        window_server::set_space_window_list_for_connection_override(None);
+        assert!(floats_are_in_front(&sim), "salt {salt}");
+        assert_eq!(sim.key, Some(tile), "salt {salt}");
+    }
+}
+
+#[test]
+fn a_float_that_a_repair_leaves_with_the_keyboard_never_becomes_the_focused_one() {
+    for (salt, case) in
+        (1..20).flat_map(|salt| [(salt, "input"), (salt, "expired"), (salt, "hovered")])
+    {
+        let mut sim = reach(salt, &TWO_AND_TWO);
+        let [top, .., tile, _] = sim.shown()[..] else { panic!() };
+        // The tile has the keyboard, then comes over the floats.
+        sim.make_key(tile, true);
+        while sim.key != Some(top) {
+            sim.obey();
+            if !sim.events.is_empty() {
+                let (_, event) = sim.events.remove(0);
+                sim.reactor.handle_loop_event(event);
+            } else {
+                sim.reactor.expire_focus(sim.reactor.focus.recheck_at.unwrap());
+            }
+        }
+        window_server::TEST_WINDOW_AT_POINT.set(None);
+        let focused = |sim: &Sim| {
+            let engine = &sim.reactor.layout_manager.layout_engine;
+            (engine.focused_window(), sim.reactor.focused_float())
+        };
+        if case == "expired" {
+            sim.reactor.expire_focus(Instant::now() + Duration::from_secs(2));
+        } else {
+            sim.reactor.handle_loop_event(Event::FocusInput);
+            // Keys must not make the return wait longer.
+            sim.reactor.handle_loop_event(Event::KeyboardInput);
+            sim.deliver().unwrap();
+            assert_eq!(sim.key, Some(top), "salt {salt}: the input may focus another window");
+            assert_eq!(focused(&sim), (Some(tile), None), "salt {salt}, {case}");
+        }
+        if case == "hovered" {
+            sim.hover(top);
+        } else if case == "input" {
+            let back = sim.reactor.focus.recheck_at.unwrap();
+            let input = sim.reactor.focus.input_at.unwrap();
+            assert_eq!(back, input + Duration::from_millis(500));
+            // Still typing: only the keyboard goes back.
+            sim.reactor.handle_loop_event(Event::KeyboardInput);
+            sim.reactor.expire_focus(back);
+        }
+        sim.deliver().unwrap();
+        let expected = if case == "hovered" { top } else { tile };
+        assert_eq!(sim.key, Some(expected), "salt {salt}, {case}");
+        let float = (case == "hovered").then_some(top);
+        assert_eq!(focused(&sim), (Some(expected), float), "salt {salt}, {case}");
+        sim.settle().unwrap();
+        window_server::set_space_window_list_for_connection_override(None);
+        assert!(floats_are_in_front(&sim), "salt {salt}, {case}");
+        assert_eq!((sim.key, focused(&sim)), (Some(expected), (Some(expected), float)));
+    }
+}
+
+#[test]
+fn a_tile_raised_after_a_float_quits_by_shortcut_does_not_wait_for_the_typing() {
+    for salt in 1..20 {
+        let mut sim = reach(salt, &[&TWO_AND_TWO[..], &[Open(true, 0)]].concat());
+        sim.pause().unwrap();
+        let tile = *sim.shown().iter().find(|w| w.idx.get() == 4).unwrap();
+        sim.reactor.handle_loop_event(Event::ShortcutInput);
+        sim.close(sim.key.unwrap(), None);
+        sim.deliver().unwrap();
+        // macOS only brings it forward once Rift has chosen the next window.
+        sim.make_key(tile, true);
+        sim.deliver().unwrap();
+        if let Some(at) = sim.reactor.focus.recheck_at {
+            let raised = sim.reactor.focus.raised_at.expect("only a raise may delay the repair");
+            assert!(at <= raised + Duration::from_millis(100), "salt {salt}");
+        }
+        sim.settle().unwrap();
+        window_server::set_space_window_list_for_connection_override(None);
+        assert!(floats_are_in_front(&sim), "salt {salt}: {:?}", sim.shown());
+    }
+}
+
+#[test]
+fn a_key_press_does_not_delay_what_a_command_or_a_close_asks_for() {
+    for (salt, case) in
+        (1..20).flat_map(|salt| [(salt, "layout"), (salt, "next"), (salt, "close")])
+    {
+        let mut sim = reach(salt, &TWO_AND_TWO);
+        let layout = |mode| LayoutCommand::SetWorkspaceLayout { workspace: None, mode };
+        let shown = sim.shown();
+        let tile = *shown.iter().find(|w| w.idx.get() == 4).unwrap();
+        if case == "layout" {
+            sim.command(layout(LayoutMode::Floating));
+            sim.settle().unwrap();
+        }
+        sim.pause().unwrap();
+        if case == "layout" {
+            sim.make_key(tile, true);
+            sim.settle().unwrap();
+        } else {
+            // Rift has yet to put it back.
+            sim.reactor.menu_state = MenuState::Open(FIRST_PID);
+            sim.raise(tile);
+            sim.settle().unwrap();
+            sim.reactor.menu_state = MenuState::Closed;
+        }
+        assert_eq!(sim.shown()[0], tile);
+        sim.reactor.handle_loop_event(Event::KeyboardInput);
+        match case {
+            "layout" => sim.command(layout(LayoutMode::MasterStack)),
+            "next" => sim.command(LayoutCommand::NextWindow),
+            _ => sim.close(sim.key.unwrap(), None),
+        }
+        sim.deliver().unwrap();
+        window_server::set_space_window_list_for_connection_override(None);
+        assert!(floats_are_in_front(&sim), "salt {salt}, {case}: {:?}", sim.shown());
+    }
 }

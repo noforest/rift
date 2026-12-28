@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 use objc2_core_foundation::{CGPoint, CGRect};
 use tracing::{info, trace};
 
-use super::{Changes, Event, LayoutEvent, MenuState, Reactor};
+use super::{Changes, Event, LayoutEvent, MenuState, Reactor, RefocusState};
 use crate::actor::app::{Quiet, Request, WindowId};
 use crate::actor::window_notify;
 use crate::actor::wm_controller::WmEvent;
-use crate::common::collections::HashSet;
+use crate::common::collections::{HashMap, HashSet};
 use crate::sys::app::pid_t;
-use crate::sys::event::{MouseState, get_mouse_state};
+use crate::sys::event::{MouseState, double_click_interval, get_mouse_state};
 use crate::sys::geometry::CGRectExt;
 use crate::sys::screen::SpaceId;
 use crate::sys::window_server::{self, WindowServerId};
@@ -29,6 +29,17 @@ const STACK_BUDGET: Duration = Duration::from_millis(250);
 const SELF_RAISE_WINDOW: Duration = Duration::from_millis(300);
 /// How long a click or an app switch can still raise a window.
 const INPUT_RAISE_HOLD: Duration = Duration::from_millis(500);
+/// How long after a key press the next one can come: a repair would take it from its window.
+const TYPING_PAUSE: Duration = Duration::from_millis(300);
+/// How long after its last repair a tile that comes over the floats again counts as looping.
+const REPAIR_MEMORY: Duration = Duration::from_secs(3);
+/// How long the window list can still show the order from before a raise.
+const ORDER_LAG: Duration = Duration::from_millis(100);
+/// How soon to look at the order again: macOS shows a raise 8 to 18 ms after the call.
+const ORDER_POLL: Duration = Duration::from_millis(10);
+/// When to raise again windows that went behind the previous window with the keyboard, as the
+/// front float was not fully activated.
+const RAISE_RETRY: Duration = Duration::from_millis(50);
 /// How far, in points, a hand resting on the mouse can move the pointer.
 const RESTING_DISTANCE: f64 = 8.;
 
@@ -105,6 +116,10 @@ pub(super) struct FocusPlan {
     pub pointer: bool,
     /// Leave the window order alone.
     pub in_place: bool,
+    /// The top float, activated first: macOS keeps what other apps raise below the key window.
+    pub front: Option<WindowId>,
+    /// Only move the keyboard, even if a tile is over a float.
+    pub keyboard_only: bool,
 }
 
 pub(super) struct FocusIntent {
@@ -126,8 +141,20 @@ pub(super) struct FocusIntent {
     pub overview: Option<Instant>,
 }
 
-struct Stacking {
+pub(super) struct Stacking {
     authority: FocusAuthority,
+    /// The float activated first, which stays in front. Each step then waits for the real order.
+    pub(super) front: Option<WindowId>,
+    /// What was asked for so far, bottom to top.
+    raised: Vec<WindowId>,
+    /// Windows that never moved: their place no longer counts.
+    given_up: Vec<WindowId>,
+    /// Once the app has done its part of the step: when to look at the order again.
+    check_at: Option<Instant>,
+    /// When to raise the current windows a second time.
+    retry_at: Option<Instant>,
+    /// When to give up on the windows left. Each app has its own shorter deadline.
+    until: Instant,
     batches: std::vec::IntoIter<Vec<WindowId>>,
     current: Vec<WindowId>,
 }
@@ -146,25 +173,37 @@ pub(super) struct SelfRaiseWatch {
 pub(super) struct FocusState {
     latest: Option<FocusIntent>,
     generation: u64,
-    stacking: Option<Stacking>,
+    pub(super) stacking: Option<Stacking>,
     warp: Option<FocusAuthority>,
     // Only issued operations can have late native effects. Keep a bounded
     // history while another intent is pending. Native events have no request ID.
     superseded: VecDeque<(WindowId, Instant)>,
     /// The floats, bottom to top, as they will be once the latest explicit focus lands.
     pub(super) restack: Vec<WindowId>,
-    /// New tiles, and those clicked or focused by a command, and when. macOS or their app puts
-    /// them over the floats, until those are raised.
-    pub(super) tiles_opened: Vec<(WindowId, Instant)>,
-    /// The last input, until floats are raised over the tile it focused: once, or an app that
-    /// raises itself could loop.
-    outside_input: Option<Instant>,
+    /// Whether a tile may have come over a float since the last check.
+    pub(super) check_order: bool,
+    /// When to check again after an input or a raise whose effects may be yet to come.
+    pub(super) recheck_at: Option<Instant>,
+    /// When to check anyway, if no event ends what a check waits for.
+    pub(super) unsettled_at: Option<Instant>,
+    /// The last raise that Rift asked for, once done or cut short.
+    pub(super) raised_at: Option<Instant>,
+    /// The tiles put back below the floats since the last input, for which window with the
+    /// keyboard, how often and when last: an app that raises itself could loop.
+    pub(super) repairs: HashMap<(WindowId, WindowId), (u8, Instant)>,
+    /// The float activated to bring the others back, and the window that gets the keyboard next.
+    pub(super) borrowed: Option<(WindowId, WindowId)>,
+    double_click: Duration,
     /// Whether the left button was released since the last press, which macOS can tell late.
     pub(super) released: bool,
     pub(super) self_raise_watch: Option<SelfRaiseWatch>,
     /// The window whose covers are coming back. Until then hover would see it uncovered.
     pub(super) recovering: Option<(WindowId, Instant)>,
     pub(super) input_at: Option<Instant>,
+    /// The last key press, which can open or activate an app.
+    typed_at: Option<Instant>,
+    /// The last key press without Command, which another can follow.
+    typing_at: Option<Instant>,
     /// Where the pointer was at the last command or new window, until it really moves.
     pub(super) resting_at: Option<CGPoint>,
     /// Whether the pointer really moved while an explicit focus was landing.
@@ -175,6 +214,14 @@ pub(super) struct FocusState {
 }
 
 impl FocusState {
+    // shortcut: read once, on the main thread; a new system setting needs a restart.
+    pub(super) fn new() -> Self {
+        Self {
+            double_click: double_click_interval(),
+            ..Default::default()
+        }
+    }
+
     fn remember(&mut self, window: WindowId, deadline: Instant) {
         if self.superseded.len() == 8 {
             self.superseded.pop_front();
@@ -186,6 +233,9 @@ impl FocusState {
         if let Some(intent) = self.latest.take()
             && intent.authority.revoke()
         {
+            if !intent.pointer {
+                self.raised_at = Some(Instant::now());
+            }
             self.remember(intent.window, intent.authority.deadline);
         }
         if let Some(warp) = self.warp.take() {
@@ -194,6 +244,7 @@ impl FocusState {
         if let Some(stack) = self.stacking.take()
             && stack.authority.revoke()
         {
+            self.raised_at = Some(Instant::now());
             for window in stack.current {
                 self.remember(window, stack.authority.deadline);
             }
@@ -205,8 +256,14 @@ impl FocusState {
             .iter()
             .map(|intent| intent.authority.deadline)
             .chain(self.stacking.iter().map(|stack| stack.authority.deadline))
+            .chain(self.stack_check())
+            .chain(self.recheck_at)
+            .chain(self.unsettled_at)
             .min()
     }
+
+    /// When to look again whether the order shows the current step of a restacking.
+    pub(super) fn stack_check(&self) -> Option<Instant> { self.stacking.as_ref()?.check_at }
 
     pub fn covers(&self, space: SpaceId) -> bool {
         self.latest
@@ -236,6 +293,18 @@ impl FocusState {
 pub(super) fn overlaps(a: &CGRect, b: &CGRect) -> bool {
     let overlap = a.intersection(b).size;
     overlap.width > 1. && overlap.height > 1.
+}
+
+impl FocusPlan {
+    /// Raise `order`, bottom to top.
+    fn bring_back(&mut self, mut order: Vec<WindowId>) {
+        self.front = order.pop();
+        self.raise_windows = order.chunk_by(|a, b| a.pid == b.pid).map(<[_]>::to_vec).collect();
+        // Only the windows of the active app come over it: raise it again after them.
+        for batch in &mut self.raise_windows {
+            batch.extend(self.front.filter(|front| front.pid == batch[0].pid));
+        }
+    }
 }
 
 impl Reactor {
@@ -268,7 +337,7 @@ impl Reactor {
             self.focus.self_raise_watch = None;
         }
         if let Some((window, warp)) = plan.focus_window {
-            self.focus.tiles_opened.clear();
+            self.focus.borrowed = None;
             // A window focused in place has focus but may be covered.
             let behind = self.main_window_tracker.in_place;
             let mut force_raise = behind.is_some_and(|(focused, _)| focused == window)
@@ -299,20 +368,21 @@ impl Reactor {
             if !plan.pointer
                 && plan.raise_windows.iter().all(Vec::is_empty)
                 && let Some(space) = space
+                && plan.front.is_none()
+                && !plan.keyboard_only
                 && let Some(order) = self.restack(window, space, in_place)
             {
-                plan.raise_windows =
-                    order.chunk_by(|a, b| a.pid == b.pid).map(<[_]>::to_vec).collect();
-                force_raise = true;
-                in_place |= !self.layout_manager.layout_engine.is_window_floating(window);
+                plan.bring_back(order);
             }
-            // Its app can still raise a tile that a command focuses below the floats.
-            if in_place
-                && !plan.pointer
-                && !plan.in_place
-                && !self.layout_manager.layout_engine.is_window_floating(window)
-            {
-                self.focus.tiles_opened.push((window, now));
+            if let Some(front) = plan.front {
+                if front == window && plan.raise_windows.is_empty() {
+                    plan.front = None;
+                    in_place = false;
+                } else {
+                    in_place = true;
+                    self.focus.borrowed = Some((front, window)).filter(|_| front != window);
+                }
+                force_raise = true;
             }
             let native_first = space.is_some()
                 && self.workspace_switch_manager.active_workspace_switch == space
@@ -348,13 +418,28 @@ impl Reactor {
             plan.raise_windows.clear();
         }
 
-        if plan.raise_windows.iter().any(|batch| !batch.is_empty()) {
-            self.focus.stacking = Some(Stacking {
-                authority: FocusAuthority::new(generation, now + STACK_BUDGET),
-                batches: plan.raise_windows.into_iter(),
-                current: Vec::new(),
+        if plan.front.is_some() || plan.raise_windows.iter().any(|batch| !batch.is_empty()) {
+            let authority = FocusAuthority::new(generation, now + STACK_BUDGET);
+            let front = plan.front.filter(|front| {
+                let request = Request::Focus(*front, authority.clone(), FocusMode::Raise);
+                self.apps.get(&front.pid).is_some_and(|app| app.handle.send(request).is_ok())
             });
-            self.advance_stacking(generation, false);
+            // The keyboard is not where it was: keep time to give it back.
+            let budget = front.map_or(STACK_BUDGET, |_| FOCUS_LIFETIME - STACK_BUDGET);
+            self.focus.stacking = Some(Stacking {
+                authority,
+                front,
+                raised: front.into_iter().collect(),
+                given_up: Vec::new(),
+                check_at: None,
+                retry_at: None,
+                until: now + budget,
+                batches: plan.raise_windows.into_iter(),
+                current: front.into_iter().collect(),
+            });
+            if front.is_none() {
+                self.advance_stacking(generation, false);
+            }
         } else {
             self.dispatch_focus();
         }
@@ -391,16 +476,19 @@ impl Reactor {
 
     /// Whether focusing `window` in place would let its app put it above the windows covering it.
     pub(super) fn would_raise_itself(&self, window: WindowId, space: SpaceId) -> bool {
-        let bundle_id = self.apps.get(&window.pid).and_then(|app| app.info.bundle_id.as_ref());
         let recovering =
             self.focus.recovering.is_some_and(|(w, until)| w == window && Instant::now() < until);
-        bundle_id.is_some_and(|id| self.focus.self_raisers.contains(id))
+        self.is_self_raiser(window)
             && (recovering
                 || self.covers(window, space).iter().any(|&(pid, _)| pid != window.pid))
     }
 
     fn watch_self_raise(&mut self, window: WindowId, space: SpaceId, now: Instant) {
-        if self.focus.input_at.is_none_or(|at| now >= at + INPUT_RAISE_HOLD)
+        // A raise that the user or Rift asked for can land late.
+        if [self.focus.input_at, self.focus.typed_at, self.focus.raised_at]
+            .iter()
+            .flatten()
+            .all(|&at| now >= at + INPUT_RAISE_HOLD)
             && let Some(app) = self.apps.get(&window.pid)
             && let Some(bundle_id) = app.info.bundle_id.clone()
             && !self.focus.self_raisers.contains(&bundle_id)
@@ -423,9 +511,16 @@ impl Reactor {
 
     pub(super) fn watches_self_raise(&self, window: WindowServerId) -> bool {
         self.focus.self_raise_watch.as_ref().is_some_and(|watch| watch.window == window)
-            || self.windows.tracked_window_id(window).is_some_and(|window| {
-                self.focus.tiles_opened.iter().any(|&(tile, _)| tile == window)
-            })
+    }
+
+    /// Have the order checked if `window` is a tile that is shown.
+    pub(super) fn note_reordered(&mut self, window: WindowServerId) {
+        self.focus.check_order |= self.windows.tracked_window_id(window).is_some_and(|window| {
+            !self.layout_manager.layout_engine.is_window_floating(window)
+                && self
+                    .assigned_space_for_window_id(window)
+                    .is_some_and(|space| !self.window_in_non_active_workspace(space, window))
+        });
     }
 
     pub(super) fn learn_self_raise(&mut self, changes: &mut Changes, window: WindowServerId) {
@@ -491,13 +586,29 @@ impl Reactor {
         self.focus.remember(window, until);
         self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, front));
         changes.focus_warp = None;
-        changes.focus = Some(FocusPlan {
-            raise_windows: order.chunk_by(|a, b| a.pid == b.pid).map(<[_]>::to_vec).collect(),
+        let plan = changes.focus.insert(FocusPlan {
             focus_window: Some((front, None)),
             focus_quiet: Quiet::Yes,
-            in_place: order.last() != Some(&front),
+            in_place: true,
             ..Default::default()
         });
+        plan.bring_back(order);
+    }
+
+    /// The tile in front of a float that it overlaps, if any.
+    fn tile_over_float(&self, stack: &[WindowId]) -> Option<WindowId> {
+        let engine = &self.layout_manager.layout_engine;
+        let frame = |wid| self.windows.window(wid).map(|state| state.frame_monotonic);
+        stack.iter().enumerate().find_map(|(index, &tile)| {
+            let target = frame(tile).filter(|_| !engine.is_window_floating(tile))?;
+            stack[index..]
+                .iter()
+                .any(|&wid| {
+                    engine.is_window_floating(wid)
+                        && frame(wid).is_some_and(|frame| overlaps(&frame, &target))
+                })
+                .then_some(tile)
+        })
     }
 
     /// The windows to raise, bottom to top, so that the floats end above a tile and in order.
@@ -507,15 +618,14 @@ impl Reactor {
         space: SpaceId,
         in_place: bool,
     ) -> Option<Vec<WindowId>> {
-        let floating = self.layout_manager.layout_engine.is_window_floating(window);
-        let interrupted = std::mem::take(&mut self.focus.restack);
-        let needed = !interrupted.is_empty() || !in_place && !floating;
-        let mut order: Vec<_> = self.floats(space).collect();
+        let engine = &self.layout_manager.layout_engine;
+        let floating = engine.is_window_floating(window);
+        let mut order: Vec<_> = self.stacked_windows(space).collect();
+        let needed = !in_place && !floating || self.tile_over_float(&order).is_some();
+        order.retain(|&wid| engine.is_window_floating(wid));
         order.reverse();
-        // Floats still waiting to come back over a tile keep their previous order.
-        order.sort_by_key(|wid| {
-            interrupted.iter().position(|old| old == wid).unwrap_or(usize::MAX)
-        });
+        self.sort_as_before(&mut order);
+        self.focus.restack.clear();
         if floating && !in_place {
             order.retain(|&wid| wid != window);
             order.push(window);
@@ -526,11 +636,9 @@ impl Reactor {
         if !needed || order.is_empty() {
             return None;
         }
-        if !floating {
+        // In place, no other tile covers it: its raise could only land late, over the floats.
+        if !floating && !in_place {
             order.insert(0, window);
-        } else if !in_place {
-            // Its own focus raises it.
-            order.pop();
         }
         Some(order)
     }
@@ -604,6 +712,12 @@ impl Reactor {
         let generation = self.focus.generation;
         self.focus.stacking = Some(Stacking {
             authority: FocusAuthority::new(generation, Instant::now() + STACK_BUDGET),
+            front: None,
+            raised: Vec::new(),
+            given_up: Vec::new(),
+            check_at: None,
+            retry_at: None,
+            until: Instant::now() + STACK_BUDGET,
             batches: vec![vec![window]].into_iter(),
             current: Vec::new(),
         });
@@ -623,85 +737,155 @@ impl Reactor {
                 .any(|(&id, t)| t.visible && t.space == space && self.is_unmanaged_transient(id))
     }
 
-    /// Have the floats come back above `window` if an input outside Rift just focused it.
-    pub(super) fn note_outside_focus(&mut self, window: WindowId) {
-        let now = Instant::now();
-        if self.focus.outside_input.is_some_and(|at| at.elapsed() < super::REPLACEMENT_HOLD)
-            // A hover replaced by another one can still land.
-            && self.focus.superseded.iter().all(|&(old, until)| old != window || now >= until)
+    /// Put any tile that came over a float back below the floats, whatever brought it there.
+    pub(super) fn keep_tiles_below_floats(&mut self, now: Instant) {
+        self.step_stacking(now);
+        // Each repair moves the keyboard, which would disturb a click or a text selection.
+        if !self.focus.check_order
+            || !self.focus.released && get_mouse_state() == Some(MouseState::Down)
         {
-            self.focus.tiles_opened.push((window, now));
-        }
-    }
-
-    /// Bring the floats back above a new tile, in their order, once macOS has focused it.
-    pub(super) fn raise_floats_over_opened_tile(&mut self) {
-        let Some(tile) = self.main_window() else { return };
-        let mut opened = self.focus.tiles_opened.iter();
-        if !opened.any(|&(wid, at)| wid == tile && at.elapsed() < super::REPLACEMENT_HOLD) {
             return;
         }
-        let Some(space) = self.assigned_space_for_window_id(tile) else { return };
+        if self.focus.pending().is_some() || self.focus.stacking.is_some() {
+            return;
+        }
+        let Some(target) = self.main_window() else { return };
+        if let Some((float, owner)) = self.focus.borrowed {
+            // The input that cut the repair short may be about to focus another window. Giving the
+            // keyboard back at once would take it from there. Keys do not make this wait longer.
+            if let Some(until) = self.focus.input_at.map(|at| at + INPUT_RAISE_HOLD)
+                && now < until
+                && (target == float || target == owner)
+            {
+                self.focus.recheck_at = Some(until);
+                return;
+            }
+            if self.is_borrowed(target)
+                && let Some(space) = self.assigned_space_for_window_id(owner)
+            {
+                if !self.blocks_stacking(space) {
+                    self.give_keyboard_back(space, owner);
+                }
+                return;
+            }
+            // The float can still take the keyboard late.
+            let late = self.focus.superseded.iter().any(|&(w, until)| w == float && now < until);
+            if target != owner || !late {
+                self.focus.borrowed = None;
+            }
+        }
+        if self.focus.recheck_at.is_some_and(|at| now < at) {
+            return;
+        }
+        if self.layout_manager.layout_engine.focused_window() != Some(target) {
+            // Either is about to follow the other. If not, `expire_focus` sees to it.
+            if self.lost_focus().is_some() {
+                self.focus.unsettled_at.get_or_insert(now + INPUT_RAISE_HOLD);
+            }
+            return;
+        }
         let engine = &self.layout_manager.layout_engine;
-        if engine.is_window_floating(tile)
-            || engine.focused_window() != Some(tile)
-            || self.blocks_stacking(space)
-            || !self
-                .stacked_windows(space)
-                .skip_while(|&wid| wid != tile)
-                .any(|wid| engine.is_window_floating(wid))
+        let (blocked, spaces): (Vec<_>, Vec<_>) =
+            self.iter_active_spaces().partition(|&space| self.blocks_stacking(space));
+        self.focus.repairs.retain(|_, &mut (_, at)| now < at + REPAIR_MEMORY);
+        let found = spaces.into_iter().find_map(|space| {
+            let stack: Vec<_> = self.stacked_windows(space).collect();
+            let tile = self.tile_over_float(&stack)?;
+            // Focused again, a tile that raises itself would only come back in front.
+            let hopeless = tile == target && self.is_self_raiser(tile)
+                || self.focus.repairs.get(&(tile, target)).is_some_and(|&(count, _)| count >= 2);
+            (!hopeless).then_some((tile, stack))
+        });
+        self.focus.check_order = !blocked.is_empty() || found.is_some();
+        let Some((tile, mut order)) = found else {
+            self.focus.restack.clear();
+            if !self.focus.check_order {
+                self.focus.unsettled_at = None;
+            }
+            return;
+        };
+        // Rift may have yet to hear of a new focus, which must not be taken back.
+        if let Some(space) = self.focus_space(target)
+            && let Some(native) = self.native_focus(space)
+            && native != target
+            && self.main_window_tracker.in_place.is_none_or(|(_, front)| front != Some(native))
         {
+            self.focus.unsettled_at.get_or_insert(now + INPUT_RAISE_HOLD);
             return;
         }
-        let mut order: Vec<_> = self.floats(space).collect();
+        // Moving the keyboard would break a double click or take a key from its window.
+        let quiet = [
+            (self.focus.input_at, self.focus.double_click),
+            (self.focus.typing_at, TYPING_PAUSE),
+            (self.focus.raised_at, ORDER_LAG),
+        ];
+        let quiet = quiet.into_iter().filter_map(|(at, hold)| Some(at? + hold)).max();
+        if let Some(until) = quiet.filter(|&until| now < until) {
+            self.focus.recheck_at = Some(until);
+            return;
+        }
+        let repair = self.focus.repairs.entry((tile, target)).or_insert((0, now));
+        *repair = (repair.0 + 1, now);
+        order.retain(|&wid| engine.is_window_floating(wid));
         order.reverse();
-        // Only raising a float of its own app can take the focus from the tile. Focusing it for
-        // nothing would make some apps raise it again.
-        let sibling = order.iter().any(|float| float.pid == tile.pid);
-        // That would disturb a click or a text selection: wait for the release.
-        if sibling && !self.focus.released && get_mouse_state() == Some(MouseState::Down) {
-            return;
-        }
-        self.focus.tiles_opened.clear();
-        self.focus.outside_input = None;
+        self.sort_as_before(&mut order);
         self.focus.restack = order.clone();
-        self.submit_focus(
-            FocusPlan {
-                raise_windows: order.chunk_by(|a, b| a.pid == b.pid).map(<[_]>::to_vec).collect(),
-                focus_window: sibling.then_some((tile, None)),
-                focus_quiet: Quiet::Yes,
-                in_place: true,
-                ..Default::default()
-            },
-            None,
-        );
+        let mut plan = FocusPlan {
+            focus_window: Some((target, None)),
+            focus_quiet: Quiet::Yes,
+            in_place: true,
+            ..Default::default()
+        };
+        plan.bring_back(order);
+        self.submit_focus(plan, None);
     }
 
-    /// Have `plan` bring all floats in front in their order, and the tile it focuses below them
-    /// if `raise_tile`.
-    pub(super) fn plan_floats_in_front(
-        &mut self,
-        plan: &mut FocusPlan,
-        space: SpaceId,
-        raise_tile: bool,
-    ) {
-        let Some((window, _)) = plan.focus_window else { return };
-        let mut order: Vec<_> = self.floats(space).collect();
-        if order.is_empty() {
-            return;
-        }
-        order.reverse();
-        self.focus.restack = order.clone();
-        // Focusing a window for nothing would make some apps raise it again.
-        let focused = self.focus.pending().is_none() && self.main_window() == Some(window);
-        if focused && !order.iter().any(|&float| float != window && float.pid == window.pid) {
-            plan.focus_window = None;
-        }
-        if raise_tile && !order.contains(&window) {
-            order.insert(0, window);
-        }
-        plan.raise_windows = order.chunk_by(|a, b| a.pid == b.pid).map(<[_]>::to_vec).collect();
-        plan.in_place = true;
+    /// The window with the keyboard, if it could be the focused one of its layout but is not.
+    fn lost_focus(&self) -> Option<(SpaceId, WindowId)> {
+        let window = self.main_window()?;
+        let space = self.assigned_space_for_window_id(window)?;
+        (self.layout_manager.layout_engine.focused_window() != Some(window)
+            && matches!(self.refocus_state, RefocusState::None)
+            && self.is_workspace_focus_candidate(space, window))
+        .then_some((space, window))
+    }
+
+    /// Whether `window` only has the keyboard because a repair was cut short.
+    pub(super) fn is_borrowed(&self, window: WindowId) -> bool {
+        self.focus.borrowed.is_some_and(|(float, owner)| {
+            float == window
+                && self
+                    .assigned_space_for_window_id(owner)
+                    .is_some_and(|space| self.is_workspace_focus_candidate(space, owner))
+        })
+    }
+
+    fn give_keyboard_back(&mut self, space: SpaceId, owner: WindowId) {
+        self.layout_manager.layout_engine.commit_workspace_focus(
+            &mut self.windows,
+            space,
+            Some(owner),
+        );
+        let plan = FocusPlan {
+            focus_window: Some((owner, None)),
+            focus_quiet: Quiet::Yes,
+            in_place: true,
+            keyboard_only: true,
+            ..Default::default()
+        };
+        self.submit_focus(plan, None);
+    }
+
+    /// Floats still waiting to come back over a tile keep their previous order.
+    fn sort_as_before(&self, order: &mut [WindowId]) {
+        let before = &self.focus.restack;
+        order.sort_by_key(|wid| before.iter().position(|old| old == wid).unwrap_or(usize::MAX));
+    }
+
+    fn is_self_raiser(&self, window: WindowId) -> bool {
+        let app = self.apps.get(&window.pid);
+        app.and_then(|app| app.info.bundle_id.as_ref())
+            .is_some_and(|id| self.focus.self_raisers.contains(id))
     }
 
     /// Whether raising `window` would cover another window, or put a tile above a float.
@@ -715,10 +899,77 @@ impl Reactor {
         })
     }
 
-    pub(super) fn advance_stacking(&mut self, generation: u64, expired: bool) {
+    pub(super) fn stack_finished(&mut self, generation: u64) {
+        if let Some(stack) = &mut self.focus.stacking
+            && stack.authority.generation == generation
+        {
+            stack.check_at = Some(Instant::now());
+            self.step_stacking(Instant::now());
+        }
+    }
+
+    /// Go on with the restacking once the order shows what was asked for: calls return before.
+    fn step_stacking(&mut self, now: Instant) {
+        // Without its front float, the others would go behind the tile: leave them to a new check.
+        if let Some(stack) = &self.focus.stacking
+            && let Some(front) = stack.front
+            && !self
+                .assigned_space_for_window_id(front)
+                .is_some_and(|space| self.is_workspace_focus_candidate(space, front))
+        {
+            let generation = stack.authority.generation;
+            self.focus.check_order = true;
+            self.focus.stacking.as_mut().unwrap().batches = Vec::new().into_iter();
+            self.advance_stacking(generation, false);
+            return;
+        }
+        if let Some(stack) = &self.focus.stacking
+            && stack.check_at.is_some()
+        {
+            if self.has_landed(stack) {
+                self.advance_stacking(stack.authority.generation, false);
+            } else if let Some(stack) = &mut self.focus.stacking {
+                stack.check_at = Some(now + ORDER_POLL);
+                if stack.retry_at.take_if(|at| now >= *at).is_some()
+                    && let Some(app) = stack.current.first().and_then(|w| self.apps.get(&w.pid))
+                {
+                    let request = Request::Stack(stack.current.clone(), stack.authority.clone());
+                    _ = app.handle.send(request);
+                }
+            }
+        }
+    }
+
+    /// Whether the raised windows are right behind the front float: that they were already in order
+    /// would not tell that no raise is still to come.
+    fn has_landed(&self, stack: &Stacking) -> bool {
+        let Some(front) = stack.front else { return true };
+        // If its app loses the keyboard before it is in front, it never gets there.
+        if stack.raised == [front] && !self.main_window_tracker.is_globally_frontmost(front.pid) {
+            return false;
+        }
+        let Some(space) = self.assigned_space_for_window_id(front) else { return true };
+        let order: Vec<_> =
+            self.stacked_windows(space).filter(|wid| !stack.given_up.contains(wid)).collect();
+        let mut expected = vec![front];
+        expected.extend(stack.raised.iter().rev().filter(|&&window| window != front));
+        expected.retain(|window| order.contains(window));
+        order.starts_with(&expected)
+    }
+
+    fn advance_stacking(&mut self, generation: u64, expired: bool) {
         let Some(stack) = &mut self.focus.stacking else { return };
         if stack.authority.generation != generation {
             return;
+        }
+        let target = self.focus.latest.as_ref().map(|intent| intent.window);
+        if stack.current.first().is_some_and(|&w| Some(w) == stack.front && Some(w) == target) {
+            stack.current.clear();
+        }
+        stack.check_at = None;
+        if expired {
+            let front = stack.front;
+            stack.given_up.extend(stack.current.iter().filter(|&&wid| Some(wid) != front));
         }
         // Retain possible late AX z-order effects from the previous batch.
         if stack.authority.issued() {
@@ -728,18 +979,34 @@ impl Reactor {
             }
         }
         let stack = self.focus.stacking.as_mut().unwrap();
-        if !expired && stack.authority.is_current() {
-            for batch in stack.batches.by_ref() {
-                let Some(window) = batch.first() else { continue };
-                if let Some(app) = self.apps.get(&window.pid)
-                    && app
-                        .handle
-                        .send(Request::Stack(batch.clone(), stack.authority.clone()))
-                        .is_ok()
-                {
+        if stack.authority.deadline < stack.until || !expired && stack.authority.is_current() {
+            // A slow app does not take the time of the next ones.
+            stack.authority.revoke();
+            self.focus.generation += 1;
+            let deadline = stack.until.min(Instant::now() + STACK_BUDGET);
+            stack.authority = FocusAuthority::new(self.focus.generation, deadline);
+            while let Some(batch) = self.focus.stacking.as_mut().and_then(|s| s.batches.next()) {
+                let Some(app) = batch.first().and_then(|window| self.apps.get(&window.pid)) else {
+                    continue;
+                };
+                let stack = self.focus.stacking.as_mut().unwrap();
+                let before = stack.raised.len();
+                stack.raised.extend(&batch);
+                // A raise that changes nothing could still land once the keyboard is back, behind
+                // the tile.
+                let stack = self.focus.stacking.as_ref().unwrap();
+                if stack.front.is_some() && self.has_landed(stack) {
+                    continue;
+                }
+                let request = Request::Stack(batch.clone(), stack.authority.clone());
+                let sent = app.handle.send(request).is_ok();
+                let stack = self.focus.stacking.as_mut().unwrap();
+                if sent {
+                    stack.retry_at = Some(Instant::now() + RAISE_RETRY);
                     stack.current = batch;
                     return;
                 }
+                stack.raised.truncate(before);
             }
         }
         self.focus.stacking.take().unwrap().authority.revoke();
@@ -754,6 +1021,7 @@ impl Reactor {
         // The windows just stacked can still be reported as focused.
         intent.sample_after = Instant::now();
         let window = intent.window;
+        intent.awaiting_activation |= !self.main_window_tracker.is_globally_frontmost(window.pid);
         let retry = intent.force_raise && !intent.in_place || intent.corrected;
         let mode = if !retry
             && !intent.awaiting_activation
@@ -788,20 +1056,22 @@ impl Reactor {
             self.overview_focus_outcome(stamp, false);
         }
         self.focus.cancel();
+        self.focus.check_order |= self.focus.borrowed.is_some();
     }
 
     pub(super) fn focus_input(&mut self) {
+        let repairing = self.focus.pending().is_some() || self.focus.stacking.is_some();
         self.cancel_focus();
         self.focus.superseded.clear();
         self.focus.restack.clear();
-        self.focus.tiles_opened.clear();
-        // macOS raises the clicked tile.
-        if let Some(window) = window_server::window_under_cursor()
-            && let Some(window) = self.windows.tracked_window_id(window)
+        self.focus.repairs.clear();
+        // A click on the float keeps the keyboard there. An old repair no longer counts.
+        if let Some((float, _)) = self.focus.borrowed
+            && (self.window_id_under_cursor() == Some(float)
+                || !repairing && self.main_window() != Some(float))
         {
-            self.focus.tiles_opened.push((window, Instant::now()));
+            self.focus.borrowed = None;
         }
-        self.focus.outside_input = Some(Instant::now());
         self.focus.released = false;
         self.focus.missed_hover = false;
         self.main_window_tracker.desktop_since = None;
@@ -811,10 +1081,15 @@ impl Reactor {
     /// A raise from here on can come from the input, not from a hover.
     pub(super) fn expect_input_raise(&mut self) {
         self.focus.self_raise_watch = None;
-        let now = Instant::now();
-        self.focus.input_at = Some(now);
-        // Floats that waited for the release still come back after a long press.
-        self.focus.tiles_opened.iter_mut().for_each(|(_, at)| *at = now);
+        self.focus.input_at = Some(Instant::now());
+    }
+
+    pub(super) fn note_key_press(&mut self, typing: bool) {
+        self.focus.self_raise_watch = None;
+        self.focus.typed_at = Some(Instant::now());
+        if typing {
+            self.focus.typing_at = self.focus.typed_at;
+        }
     }
 
     pub(super) fn expire_focus(&mut self, now: Instant) {
@@ -825,8 +1100,13 @@ impl Reactor {
             .is_some_and(|intent| now >= intent.authority.deadline)
         {
             self.cancel_focus();
+            if self.focus.check_order {
+                self.focus.unsettled_at.get_or_insert(now + INPUT_RAISE_HOLD);
+            }
             // macOS refused: the next command must start from the window that has focus.
-            if let Some(window) = self.main_window()
+            if self.main_window().is_some_and(|window| self.is_borrowed(window)) {
+                self.focus.recheck_at = Some(now);
+            } else if let Some(window) = self.main_window()
                 && self.layout_manager.layout_engine.focused_window() != Some(window)
                 && let Some(space) = self.focus_space(window)
             {
@@ -837,6 +1117,23 @@ impl Reactor {
             && now >= stack.authority.deadline
         {
             self.advance_stacking(stack.authority.generation, true);
+        } else if self.focus.stack_check().is_some_and(|at| now >= at) {
+            self.step_stacking(now);
+        }
+        let unsettled = self.focus.unsettled_at.take_if(|at| now >= *at).is_some();
+        if self.focus.recheck_at.take_if(|at| now >= *at).is_some() || unsettled {
+            if unsettled
+                && self.focus.check_order
+                && self.focus.pending().is_none()
+                && self.focus.stacking.is_none()
+                && let Some((space, window)) = self.lost_focus()
+                && !self.is_borrowed(window)
+            {
+                self.focus.check_order = false;
+                self.handle_event(Event::WindowServerFocusChanged(window, space, None));
+                self.focus.check_order |= self.lost_focus().is_none();
+            }
+            self.keep_tiles_below_floats(now);
         }
         self.replay_missed_hover();
     }
@@ -875,11 +1172,9 @@ impl Reactor {
         sampled_at: Option<Instant>,
     ) -> Option<Quiet> {
         let Some(intent) = &self.focus.latest else {
-            let intermediate = self
-                .focus
-                .stacking
-                .as_ref()
-                .is_some_and(|stack| stack.current.contains(&window));
+            let stacking = self.focus.stacking.as_ref();
+            let intermediate = stacking.is_some_and(|stack| stack.current.contains(&window))
+                || self.is_borrowed(window);
             return (!intermediate).then_some(Quiet::No);
         };
         let matching = window == intent.window
@@ -1020,6 +1315,12 @@ impl Reactor {
         generation: u64,
         result: FocusExecution,
     ) {
+        if let Some(stack) = &mut self.focus.stacking
+            && (stack.front, stack.authority.generation) == (Some(window), generation)
+        {
+            stack.check_at = Some(Instant::now());
+            return;
+        }
         let Some(intent) = &mut self.focus.latest else { return };
         if intent.window != window || intent.authority.generation != generation {
             return;
@@ -1052,7 +1353,11 @@ impl Reactor {
             let intent = self.focus.latest.take().unwrap();
             trace!(window = ?intent.window, age = ?intent.authority.focus_age(), "Native focus converged");
             intent.authority.finish();
-            self.focus.restack.clear();
+            self.focus.borrowed = None;
+            self.focus.check_order = true;
+            if intent.force_raise || !intent.in_place {
+                self.focus.raised_at = Some(Instant::now());
+            }
             if let Some(stamp) = intent.overview {
                 self.overview_focus_outcome(stamp, true);
             }

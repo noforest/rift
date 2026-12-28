@@ -1,5 +1,7 @@
 use std::convert::TryFrom;
+use std::time::Duration;
 
+use objc2_app_kit::NSEvent;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{
     CGAssociateMouseAndMouseCursorPosition, CGDisplayHideCursor, CGDisplayShowCursor, CGError,
@@ -48,6 +50,15 @@ thread_local! {
 }
 
 pub fn get_mouse_state() -> Option<MouseState> { Some(mouse_button_state(CGMouseButton::Left)) }
+
+/// How long after a click another one makes it a double click.
+pub(crate) fn double_click_interval() -> Duration {
+    let default = Duration::from_millis(500);
+    if cfg!(test) {
+        return default;
+    }
+    Duration::try_from_secs_f64(NSEvent::doubleClickInterval()).unwrap_or(default)
+}
 
 pub(crate) fn is_right_mouse_down() -> bool {
     mouse_button_state(CGMouseButton::Right) == MouseState::Down

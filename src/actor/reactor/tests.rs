@@ -8136,7 +8136,13 @@ fn closing_a_focused_float_focuses_the_next_float_instead_of_a_tile() {
             let (raise_tx, mut raise_rx) = actor::channel();
             reactor.focus_plans = Some(raise_tx);
 
-            let order = [closed, tile, next].map(|wid| reactor.test_window_server_id(wid).as_u32());
+            // Focused, the tile only stays in front of the window that closes.
+            let order = if case == "tile focused first" && !floating {
+                [next, closed, tile]
+            } else {
+                [closed, tile, next]
+            };
+            let order = order.map(|wid| reactor.test_window_server_id(wid).as_u32());
             window_server::set_space_window_list_for_connection_override(Some(order.to_vec()));
             match case {
                 "destroyed" => reactor.handle_event(Event::WindowDestroyed(closed)),
@@ -8396,26 +8402,56 @@ fn set_window_order(reactor: &Reactor, front_to_back: &[WindowId]) {
     window_server::set_space_window_list_for_connection_override(Some(ids.collect()));
 }
 
-/// Finish the stacking. Returns the windows it raises, then the focus.
+/// macOS puts `window` right behind `front`, or in front of everything.
+fn land(reactor: &Reactor, window: WindowId, front: Option<WindowId>) {
+    let id = |wid| reactor.test_window_server_id(wid).as_u32();
+    let mut ids = window_server::space_window_list_for_connection(&[1], 0, false);
+    ids.retain(|&other| other != id(window));
+    let front = front.filter(|&front| front != window).map(id);
+    let at = ids.iter().position(|&other| Some(other) == front).map_or(0, |at| at + 1);
+    ids.insert(at, id(window));
+    window_server::set_space_window_list_for_connection_override(Some(ids));
+}
+
+/// Finish the stacking. Returns the windows it raises, bottom to top, then the focus.
 fn finish_stacking(
     apps: &mut Apps,
     reactor: &mut Reactor,
 ) -> (Vec<WindowId>, WindowId, focus::FocusMode) {
     let mut raised = Vec::new();
+    let mut top = None;
     loop {
         let mut stacked = None;
         for request in apps.requests() {
+            let first = reactor.focus.stacking.as_ref().and_then(|stack| stack.front);
             match request {
+                // Activated first, it stays above the others.
+                Request::Focus(window, authority, focus::FocusMode::Raise)
+                    if authority.is_current() && first == Some(window) && top.is_none() =>
+                {
+                    top = Some(window);
+                    land(reactor, window, None);
+                    reactor.handle_event(Event::ApplicationGloballyActivated(window.pid));
+                    let generation = authority.generation;
+                    let result = focus::FocusExecution::Issued;
+                    reactor.handle_event(Event::FocusExecuted(window, generation, result));
+                    stacked = Some((vec![], u64::MAX));
+                }
                 Request::Stack(windows, authority) if authority.is_current() => {
                     stacked = Some((windows, authority.generation));
                 }
                 Request::Focus(window, authority, mode) if authority.is_current() => {
+                    if top == Some(window) {
+                        return (raised, window, focus::FocusMode::Raise);
+                    }
+                    raised.extend(top);
                     return (raised, window, mode);
                 }
                 _ => {}
             }
         }
         let (windows, generation) = stacked.expect("stacking must end with the focus");
+        windows.iter().for_each(|&window| land(reactor, window, top));
         raised.extend(windows);
         reactor.handle_event(Event::StackFinished(generation));
     }
@@ -8494,6 +8530,7 @@ fn covered_tile() -> (Apps, Reactor) {
     reactor.handle_event(Event::WindowServerFocusChanged(float, space, None));
     reactor.handle_event(Event::FocusInput);
     reactor.focus.input_at = None;
+    reactor.focus.raised_at = None;
     apps.requests();
     reactor.config.settings.focus_follows_mouse = true;
     reactor.window_notify_tx = Some(actor::channel().0);
@@ -8584,6 +8621,7 @@ fn tile_under_two_floats() -> (Apps, Reactor) {
     reactor.handle_event(Event::WindowServerFocusChanged(high, space, None));
     reactor.handle_event(Event::FocusInput);
     reactor.focus.input_at = None;
+    reactor.focus.raised_at = None;
     apps.requests();
     set_window_order(&reactor, &[high, low, tile]);
     (apps, reactor)
@@ -8664,7 +8702,7 @@ fn covers_come_back_below_the_float_that_was_above_them() {
 }
 
 #[test]
-fn covers_stay_behind_when_bringing_them_back_would_take_focus_away() {
+fn covers_come_back_without_taking_focus_but_not_under_a_menu() {
     let (tile, low) = (WindowId::new(1, 1), WindowId::new(3, 1));
     for case in ["moved on", "menu"] {
         let (mut apps, mut reactor) = tile_under_two_floats();
@@ -8679,11 +8717,14 @@ fn covers_stay_behind_when_bringing_them_back_would_take_focus_away() {
         set_window_order(&reactor, &[tile, WindowId::new(2, 1), low]);
         reactor.handle_event(Event::WindowServerUnhidden(reactor.test_window_server_id(tile)));
         assert!(reactor.focus.self_raise_watch.is_none(), "{case}");
-        let mut requests = apps.requests().into_iter();
-        assert!(
-            !requests.any(|r| matches!(r, Request::Stack(..) | Request::Focus(..))),
-            "{case}"
-        );
+        if case == "moved on" {
+            let (raised, focused, mode) = finish_stacking(&mut apps, &mut reactor);
+            assert_eq!((raised, focused), (vec![low, WindowId::new(2, 1)], low));
+            assert!(matches!(mode, focus::FocusMode::NativeInPlace));
+        } else {
+            let mut requests = apps.requests().into_iter();
+            assert!(!requests.any(|r| matches!(r, Request::Stack(..) | Request::Focus(..))));
+        }
         window_server::set_space_window_list_for_connection_override(None);
     }
 }
@@ -8772,6 +8813,8 @@ fn only_an_unexplained_raise_over_another_app_stops_hover_focus() {
         "click first",
         "drop",
         "drop first",
+        "typed",
+        "typed first",
         "command",
         "too late",
         "same app",
@@ -8803,8 +8846,12 @@ fn only_an_unexplained_raise_over_another_app_stops_hover_focus() {
         if case == "drop first" {
             reactor.handle_event(Event::MouseUp(crate::actor::drag::MouseButton::Left));
         }
+        if case == "typed first" {
+            reactor.handle_event(Event::KeyboardInput);
+        }
         assert!(hover_focuses(&mut apps, &mut reactor, tile), "{case}");
         match case {
+            "typed" => reactor.handle_event(Event::KeyboardInput),
             "click" => reactor.handle_event(Event::FocusInput),
             "drop" => {
                 reactor.handle_event(Event::MouseUp(crate::actor::drag::MouseButton::Left));
@@ -8826,6 +8873,29 @@ fn only_an_unexplained_raise_over_another_app_stops_hover_focus() {
         assert!(hover_focuses(&mut apps, &mut reactor, float), "{case}");
         let learned = case == "unknown cover";
         assert_eq!(hover_focuses(&mut apps, &mut reactor, tile), !learned, "{case}");
+        window_server::set_space_window_list_for_connection_override(None);
+    }
+}
+
+#[test]
+fn a_raise_that_rift_asked_for_is_not_held_against_the_app() {
+    let (high, low, tile) = (WindowId::new(2, 1), WindowId::new(3, 1), WindowId::new(1, 1));
+    for long_ago in [false, true] {
+        let (mut apps, mut reactor) = tile_under_two_floats();
+        command(&mut reactor, low);
+        finish_stacking(&mut apps, &mut reactor);
+        let generation = reactor.focus.warp_authority().unwrap().generation;
+        land_focus(&mut reactor, low, generation);
+        if long_ago {
+            reactor.focus.raised_at = None;
+        }
+        assert!(hover_focuses(&mut apps, &mut reactor, high));
+        assert!(hover_focuses(&mut apps, &mut reactor, low));
+        // Its app was slow to raise it.
+        set_window_order(&reactor, &[low, high, tile]);
+        reactor.handle_event(Event::WindowServerUnhidden(reactor.test_window_server_id(low)));
+        set_window_order(&reactor, &[high, low, tile]);
+        assert_eq!(reactor.would_raise_itself(low, SpaceId::new(1)), long_ago);
         window_server::set_space_window_list_for_connection_override(None);
     }
 }
@@ -9001,8 +9071,11 @@ fn a_float_made_tiled_goes_below_the_other_floats() {
     reactor.handle_test_layout_event(LayoutEvent::WindowFocused(space, high));
     reactor.handle_test_layout_command(LayoutCommand::ToggleWindowFloating);
     let (raised, focused, mode) = finish_stacking(&mut apps, &mut reactor);
+    let order: Vec<_> = reactor.stacked_windows(space).take(3).collect();
     window_server::set_space_window_list_for_connection_override(None);
-    assert_eq!((raised, focused), (vec![high, low], high));
+    // Bringing the other float back is enough: this one is already over the other tiles.
+    assert_eq!((raised, focused), (vec![low], high));
+    assert_eq!(order, [low, high, tile]);
     assert!(!matches!(mode, focus::FocusMode::Raise));
 }
 

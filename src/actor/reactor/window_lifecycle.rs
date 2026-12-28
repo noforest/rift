@@ -463,14 +463,13 @@ impl Reactor {
         {
             self.mark_urgent(changes, window);
         }
-        let engine = &self.layout_manager.layout_engine;
         if effects.source_workspace.is_none()
             && let Some(space) = self.assigned_space_for_window_id(window)
             && !self.window_in_non_active_workspace(space, window)
         {
-            if !engine.is_window_floating(window) {
-                self.focus.tiles_opened.push((window, Instant::now()));
-            }
+            self.focus.check_order = true;
+            // Several apps that start one after the other each need their repair.
+            self.focus.repairs.clear();
             // A hover still to be replayed is a real move.
             if !self.focus.missed_hover {
                 self.focus.resting_at = window_server::current_cursor_location().ok();

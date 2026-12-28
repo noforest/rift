@@ -274,15 +274,6 @@ impl Reactor {
         let fallback = (is_workspace_switch && !moves_workspace_membership)
             .then_some(destination)
             .flatten();
-        if toggles_floating
-            && let Some(space) = edit_space
-            && let Some(window) = response.focus_window
-            && !self.layout_manager.layout_engine.is_window_floating(window)
-        {
-            // A float made tiled is still in front of the others: have them raised over it.
-            self.focus.restack = self.floats(space).collect();
-            self.focus.restack.reverse();
-        }
         if let Some((window, frame)) = floated
             && !self.layout_manager.layout_engine.is_window_floating(window)
         {
@@ -308,11 +299,13 @@ impl Reactor {
             // Its windows overlap: only the user reorders them.
             plan.in_place = true;
         } else if from_floating_layout
-            && let Some(space) = command_space
             && let Some(plan) = &mut changes.focus
         {
-            // Tiles could be in front of the floats there.
-            self.plan_floats_in_front(plan, space, new_layout == Some(LayoutMode::Stack));
+            // Tiles could be in front of the floats there. A stack shows its focused tile.
+            let engine = &self.layout_manager.layout_engine;
+            plan.raise_windows.clear();
+            plan.in_place = new_layout != Some(LayoutMode::Stack)
+                || plan.focus_window.is_some_and(|(wid, _)| engine.is_window_floating(wid));
         }
         if is_move_node {
             changes.post_arrange_mouse_warp = post_arrange_mouse_warp;

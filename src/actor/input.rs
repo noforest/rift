@@ -932,7 +932,12 @@ impl Input {
                     return true;
                 }
                 if event_type == CGEventType::KeyDown {
-                    self.events_tx.send(Event::KeyboardInput);
+                    let flags = CGEvent::flags(Some(event));
+                    self.events_tx.send(if flags.contains(CGEventFlags::MaskCommand) {
+                        Event::ShortcutInput
+                    } else {
+                        Event::KeyboardInput
+                    });
                 }
                 if shortcut_recorder_is_frontmost() {
                     self.state
@@ -2732,6 +2737,9 @@ mod tests {
         assert!(matches!(events_rx.try_recv().unwrap().1, Event::KeyboardInput));
         assert!(events_rx.try_recv().is_err());
         assert!(wm_rx.try_recv().is_err());
+        CGEvent::set_flags(Some(&event), CGEventFlags::MaskCommand);
+        assert!(input.on_event(CGEventType::KeyDown, &event, None));
+        assert!(matches!(events_rx.try_recv().unwrap().1, Event::ShortcutInput));
 
         // Releases and Rift's own posted keys cannot release the wake guard.
         assert!(input.on_event(CGEventType::KeyUp, &event, None));
