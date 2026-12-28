@@ -36,12 +36,12 @@ const COVER_LIMIT: Duration = Duration::from_secs(1);
 /// An app may take this long to answer while it opens its first window.
 const OPENING_LIMIT: Duration = Duration::from_secs(3);
 /// How long an app that starts may take to announce a window, and how old the image kept ready
-/// for it may get. A capture under way would delay the cover, so not more often.
+/// for it may get.
 const START_LIMIT: Duration = Duration::from_secs(10);
-const READY_AGE: Duration = Duration::from_millis(500);
+const READY_AGE: Duration = Duration::from_millis(250);
 /// Between two images of a live cover.
 const LIVE_PAUSE: Duration = Duration::from_millis(15);
-/// How long a switch may wait for its capture to begin.
+/// How long a switch may wait for its capture to begin, so that keys go to the new window soon.
 const BEGIN_LIMIT: Duration = Duration::from_millis(20);
 /// An app draws its title bar as active up to 120 ms after its window got the keyboard.
 pub(super) const ACTIVE: Duration = Duration::from_millis(150);
@@ -135,7 +135,7 @@ pub(super) enum Job {
         /// Or why not.
         show: Result<Arc<Still>, &'static str>,
         capture: Result<(), &'static str>,
-        /// Told, or dropped, once the capture begins or if there is none.
+        /// Told once the capture begins, and dropped once it is over or if there is none.
         begun: mpsc::Sender<()>,
         /// Every window that Rift places there, and whether it is on the workspace left.
         placed: HashMap<u32, bool>,
@@ -144,6 +144,8 @@ pub(super) enum Job {
     Ready(Live),
     /// Its window is about to come on screen: cover it.
     Open(u64, Live),
+    /// The image for `Ready`, taken on another thread: showing it cannot wait for a capture.
+    Taken(SpaceId, Option<Arc<Still>>),
     Hide(SpaceId),
 }
 
@@ -178,9 +180,18 @@ pub(super) struct Covers {
     last_id: u64,
     pub(super) shots: HashMap<(SpaceId, VirtualWorkspaceId), Shot>,
     pub(super) up: HashMap<SpaceId, Cover>,
+    /// Closed once the capture that the last switch began is over.
+    capturing: Option<mpsc::Receiver<()>>,
 }
 
 impl Covers {
+    /// Lets the capture under way end first: nobody types on an empty workspace.
+    pub(super) fn wait_for_capture(&mut self) {
+        if let Some(over) = self.capturing.take() {
+            let _ = over.recv_timeout(CAPTURE_LIMIT);
+        }
+    }
+
     pub(super) fn last_switch(&self) -> u64 { self.last_id }
 
     fn send(&self, job: Job) {
@@ -379,8 +390,9 @@ impl Reactor {
                 .collect(),
         });
         // The old window loses the keyboard next: its app must not draw it as inactive before.
-        if capture.is_ok() {
-            let _ = begins.recv_timeout(BEGIN_LIMIT);
+        covers.capturing = None;
+        if capture.is_ok() && begins.recv_timeout(BEGIN_LIMIT).is_ok() {
+            covers.capturing = Some(begins);
         }
         capture.ok()
     }
@@ -533,7 +545,11 @@ pub(super) fn next_job(
 
 /// Runs on a thread of its own: a capture would hold up the reactor, and an image must go in time
 /// even if the reactor is stuck.
-pub(super) fn run(jobs: mpsc::Receiver<Job>, reactor: actor::Sender<Event>) {
+pub(super) fn run(
+    jobs: mpsc::Receiver<Job>,
+    own_jobs: mpsc::Sender<Job>,
+    reactor: actor::Sender<Event>,
+) {
     let mut panels: HashMap<SpaceId, Panel> = HashMap::default();
     let mut view: Option<View> = None;
     loop {
@@ -553,11 +569,21 @@ pub(super) fn run(jobs: mpsc::Receiver<Job>, reactor: actor::Sender<Event>) {
                 None => {
                     view.take_if(|view| view.live.until <= now);
                     if let Some(due) = view.take_if(|view| view.next <= now) {
-                        view = due.refresh(&mut panels, &reactor);
+                        view = due.renew(&mut panels, &own_jobs, &reactor);
                     }
                 }
                 Some(Job::Ready(live)) => {
-                    view = View::merge(view.take(), live, None).refresh(&mut panels, &reactor);
+                    let next = View::merge(view.take(), live, None);
+                    view = next.renew(&mut panels, &own_jobs, &reactor);
+                }
+                Some(Job::Taken(space, still)) => {
+                    // A cover that is up has taken newer ones.
+                    if let Some(view) = &mut view
+                        && view.live.space == space
+                        && view.cover.is_none()
+                    {
+                        view.image = still.map(|still| still.image.clone());
+                    }
                 }
                 Some(Job::Open(id, live)) => {
                     let mut next = View::merge(view.take(), live, Some(id));
@@ -647,16 +673,36 @@ impl View {
         Self { live, cover: cover.or(old.cover), image: old.image, next: old.next }
     }
 
+    fn renew(
+        mut self,
+        panels: &mut HashMap<SpaceId, Panel>,
+        jobs: &mpsc::Sender<Job>,
+        reactor: &actor::Sender<Event>,
+    ) -> Option<Self> {
+        if self.cover.is_some() {
+            return self.refresh(panels, reactor);
+        }
+        self.next = Instant::now() + READY_AGE;
+        let (live, jobs) = (self.live.clone(), jobs.clone());
+        let panels: Vec<_> = panels.values().map(|panel| panel.window.id()).collect();
+        std::thread::spawn(move || {
+            crate::sys::dispatch::set_current_thread_user_interactive();
+            autoreleasepool(|_| {
+                let still = live.take(&panels).map(|image| Still { image, others: Vec::new() });
+                let _ = jobs.send(Job::Taken(live.space, still.map(Arc::new)));
+            });
+        });
+        Some(self)
+    }
+
     /// Takes the next image, and shows it if there is a cover. None if it cannot.
     fn refresh(
         mut self,
         panels: &mut HashMap<SpaceId, Panel>,
         reactor: &actor::Sender<Event>,
     ) -> Option<Self> {
-        let mut windows = window_server::on_screen_windows(self.live.screen, LEVEL);
-        windows.retain(|window| panels.values().all(|panel| panel.window.id() != window.id));
-        let image = self.live.to_capture(&windows);
-        let image = image.and_then(|ids| capture(&ids, self.live.screen, self.live.scale));
+        let own: Vec<_> = panels.values().map(|panel| panel.window.id()).collect();
+        let image = self.live.take(&own);
         let done = image.is_some_and(|image| {
             let shown = self.cover.is_none() || self.show(&image, panels);
             self.image = Some(image);
@@ -672,7 +718,7 @@ impl View {
             }
             return None;
         }
-        self.next = Instant::now() + if self.cover.is_some() { LIVE_PAUSE } else { READY_AGE };
+        self.next = Instant::now() + LIVE_PAUSE;
         Some(self)
     }
 
@@ -687,6 +733,12 @@ impl View {
 }
 
 impl Live {
+    fn take(&self, panels: &[u32]) -> Option<CFRetained<CGImage>> {
+        let mut windows = window_server::on_screen_windows(self.screen, LEVEL);
+        windows.retain(|window| !panels.contains(&window.id));
+        capture(&self.to_capture(&windows)?, self.screen, self.scale)
+    }
+
     /// What is on screen but the windows being opened, front to back, if all may be captured.
     pub(super) fn to_capture(&self, windows: &[OnScreen]) -> Option<Vec<u32>> {
         let opening = |window: &&OnScreen| {

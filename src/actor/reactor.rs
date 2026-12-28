@@ -1120,12 +1120,12 @@ impl Reactor {
             tracing::info!("no Screen Recording access: workspace switches are not covered");
         } else if let Some(events_tx) = events_tx {
             let (jobs_tx, jobs) = std::sync::mpsc::channel();
-            reactor.borrow_mut().workspace_switch_manager.covers.jobs = Some(jobs_tx);
+            reactor.borrow_mut().workspace_switch_manager.covers.jobs = Some(jobs_tx.clone());
             std::thread::Builder::new()
                 .name("rift-cover".into())
                 .spawn(move || {
                     crate::sys::dispatch::set_current_thread_user_interactive();
-                    cover::run(jobs, events_tx);
+                    cover::run(jobs, jobs_tx, events_tx);
                 })
                 .expect("cover thread");
         }
@@ -3316,6 +3316,7 @@ impl Reactor {
         let layout_changed = arrange && self.commit_layouts(&mut changes);
         self.direct_window = None;
         if let Some(space) = changes.desktop_after_switch {
+            self.workspace_switch_manager.covers.wait_for_capture();
             self.focus_desktop_if_active_workspace_empty(space);
         }
         if arrange && dragging {
