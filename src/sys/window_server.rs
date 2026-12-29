@@ -1304,6 +1304,48 @@ pub fn is_active_app(pid: pid_t) -> Option<bool> {
     Some(ProcessSerialNumber::for_pid(pid).is_ok_and(|psn| psn == front))
 }
 
+/// Whether a panel above the other windows has the keyboard, as a launcher's or a menu bar app's:
+/// most close as soon as another app comes forward. `is_managed` leaves out the active app's own.
+#[cfg(not(test))]
+pub fn panel_has_keyboard(is_managed: impl Fn(WindowServerId) -> bool) -> bool {
+    let Some(front) = front_process() else { return false };
+    let (mut key, mut fallback) = (ProcessSerialNumber::default(), 0);
+    // macOS falls back to the active app unless a panel took the keyboard without activating its own.
+    if cg_ok(unsafe { SLPSGetKeyFocusProcess(&mut key, &mut fallback) }).is_ok()
+        && fallback == 0
+        && key != front
+    {
+        return true;
+    }
+    let Some(pid) = front.pid().filter(|&pid| pid != std::process::id() as pid_t) else {
+        return false;
+    };
+    let windows = get_visible_windows_raw::<CFDictionary<CFString, CFType>>();
+    let mut panels = windows
+        .iter()
+        .filter(|entry| {
+            get_num(entry, unsafe { kCGWindowOwnerPID }) == Some(pid.into())
+                && get_num(entry, unsafe { kCGWindowLayer }).is_some_and(|layer| layer > 0)
+        })
+        .filter_map(|entry| get_num(&entry, unsafe { kCGWindowNumber })?.try_into().ok())
+        .map(WindowServerId::new)
+        .filter(|&id| !is_managed(id))
+        .peekable();
+    if panels.peek().is_none() {
+        return false;
+    }
+    // Only the app knows which of its windows has the keyboard. Do not wait for one that hangs.
+    let app = AXUIElement::application(pid);
+    let _ = unsafe { app.set_messaging_timeout(0.1) };
+    let focused = app.focused_window().and_then(|window| WindowServerId::try_from(&window));
+    focused.is_ok_and(|focused| panels.any(|id| id == focused))
+}
+
+#[cfg(test)]
+pub fn panel_has_keyboard(_is_managed: impl Fn(WindowServerId) -> bool) -> bool {
+    TEST_PANEL_HAS_KEYBOARD.get()
+}
+
 #[cfg(not(test))]
 fn is_running(pid: pid_t) -> bool { ProcessSerialNumber::for_pid(pid).is_ok() }
 
@@ -1493,6 +1535,7 @@ thread_local! {
     pub(crate) static TEST_PRIMED: std::cell::Cell<Primed> = const { std::cell::Cell::new(Primed::Done) };
     pub(crate) static TEST_KEYBOARD_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static TEST_GONE_APP: std::cell::Cell<Option<pid_t>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_PANEL_HAS_KEYBOARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static TEST_ACTIVE_APP: std::cell::Cell<Option<pid_t>> = const { std::cell::Cell::new(None) };
 }
 

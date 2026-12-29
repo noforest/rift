@@ -9237,6 +9237,31 @@ fn hovering_a_tile_waits_briefly_for_the_first_window_of_the_frontmost_app() {
 }
 
 #[test]
+fn hovering_does_not_take_the_keyboard_from_a_panel() {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+    let (focused, tile) = (WindowId::new(1, 1), WindowId::new(1, 2));
+    come_forward(&mut reactor, space, focused);
+    apps.simulate_until_quiet(&mut reactor);
+    reactor.handle_event(Event::FocusInput);
+    let layout_focus = reactor.layout_manager.layout_engine.focused_window();
+    apps.requests();
+
+    window_server::TEST_PANEL_HAS_KEYBOARD.set(true);
+    hover(&mut reactor, tile);
+    assert!(focus_requests(&mut apps).is_empty());
+    assert!(reactor.focus.pending().is_none());
+    assert_eq!(reactor.layout_manager.layout_engine.focused_window(), layout_focus);
+
+    // Once it closed, the next move focuses as usual.
+    window_server::TEST_PANEL_HAS_KEYBOARD.set(false);
+    hover(&mut reactor, tile);
+    assert_eq!(focus_requests(&mut apps)[0].0, tile);
+}
+
+#[test]
 fn a_reopened_window_does_not_hold_off_the_pointer() {
     let (mut apps, mut reactor) = test_context();
     let space = SpaceId::new(1);

@@ -2658,6 +2658,11 @@ impl Reactor {
                 if is_main && self.layout_manager.layout_engine.focused_window() == Some(window) {
                     return Ok(());
                 }
+                if !is_main
+                    && window_server::panel_has_keyboard(|id| !self.is_unmanaged_transient(id))
+                {
+                    return Ok(());
+                }
                 if let Some(space) = active_space {
                     if !is_main && self.would_raise_itself(window, space) {
                         return Ok(());
@@ -7136,6 +7141,7 @@ impl Reactor {
                 .workspaces()
                 .windows_in_active_workspace(&self.windows, space)
                 .is_empty()
+            || window_server::panel_has_keyboard(|id| !self.is_unmanaged_transient(id))
         {
             return false;
         }
