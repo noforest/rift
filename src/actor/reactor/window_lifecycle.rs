@@ -484,15 +484,21 @@ impl Reactor {
             && self.window_is_standard(window)
             && let Some(space) = self.assigned_space_for_window_id(window)
             && !self.window_in_non_active_workspace(space, window)
-            && (self.kept_focus.take_if(|(pid, ..)| *pid == window.pid).is_some_and(
-                |(_, kept, at)| {
-                    at.elapsed() < REFUSAL_HOLD
-                        && kept == self.layout_manager.layout_engine.focused_window()
-                },
-            ) || self.desktop_awaits_window(space, window.pid))
         {
-            self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, window));
-            self.stage_layout_focus(changes, Vec::new(), window, Quiet::No);
+            let kept = self.kept_focus.take_if(|(pid, ..)| *pid == window.pid);
+            let kept = kept.filter(|(.., at)| at.elapsed() < REFUSAL_HOLD);
+            if kept.is_some() {
+                // shortcut: also drops a mark from before the refusal, tell them apart if missed
+                self.urgent_windows.retain(|marked| marked.pid != window.pid);
+                changes.refresh_menu = true;
+            }
+            let focused = self.layout_manager.layout_engine.focused_window();
+            if kept.is_some_and(|(_, kept, _)| kept == focused)
+                || self.desktop_awaits_window(space, window.pid)
+            {
+                self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, window));
+                self.stage_layout_focus(changes, Vec::new(), window, Quiet::No);
+            }
         }
         if let Some(space) = self.assigned_space_for_window_id(window)
             && effects.source_workspace.is_none()

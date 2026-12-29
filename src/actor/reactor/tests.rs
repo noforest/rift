@@ -6800,6 +6800,7 @@ fn window_opened_here_by_an_app_refused_for_its_hidden_one_takes_focus() {
         // The keyboard is back before the window shows up.
         apps.simulate_until_quiet(&mut reactor);
         assert_eq!(reactor.main_window(), Some(current));
+        assert!(reactor.urgent_windows.contains(&hidden));
         if let Some((_, _, refused_at)) = &mut reactor.kept_focus {
             *refused_at = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap();
         }
@@ -6814,6 +6815,7 @@ fn window_opened_here_by_an_app_refused_for_its_hidden_one_takes_focus() {
         reactor.handle_event(Event::WindowCreated(opened, info, None, None));
         window_server::set_window_spaces_override(id, None);
         assert!(reactor.test_active_workspace_windows(space).contains(&opened));
+        assert_eq!(reactor.urgent_windows.contains(&hidden), secs == 4, "{secs}");
         let requested = focus_requests(&mut apps);
         assert_eq!(!requested.is_empty(), focused == opened, "{secs}: {requested:?}");
         for (window, _, mode) in requested {
