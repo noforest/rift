@@ -10,7 +10,7 @@ use cgs::compositor::{
 };
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
-use objc2_core_foundation::{CFRetained, CGPoint, CGRect};
+use objc2_core_foundation::{CFRetained, CGPoint, CGRect, Type};
 use objc2_core_graphics::CGImage;
 use objc2_quartz_core::CALayer;
 use tracing::{debug, warn};
@@ -573,7 +573,11 @@ pub(super) fn run(
             }
             match job {
                 None => {
-                    view.take_if(|view| view.live.until <= now);
+                    if let Some(over) = view.take_if(|view| view.live.until <= now)
+                        && let Some(panel) = panels.get_mut(&over.live.space)
+                    {
+                        panel.hide();
+                    }
                     if let Some(due) = view.take_if(|view| view.next <= now) {
                         view = due.renew(&mut panels, &own_jobs, &reactor);
                     }
@@ -589,15 +593,27 @@ pub(super) fn run(
                         && view.cover.is_none()
                     {
                         view.image = still.map(|still| still.image.clone());
+                        // Loading it takes longer than a frame: only the order is left for later.
+                        let Live { screen, scale, .. } = view.live;
+                        if let Some(image) = &view.image
+                            && let Ok(panel) = panel(&mut panels, space, screen, scale)
+                            && panel.until.is_none()
+                        {
+                            let _ = panel.load(image);
+                        }
                     }
                 }
                 Some(Job::Open(id, live)) => {
                     let mut next = View::merge(view.take(), live, Some(id));
-                    // At once, even if it is a little old: the window is coming.
-                    if let Some(image) = next.image.take() {
-                        next.show(&image, &mut panels);
-                    }
-                    view = next.refresh(&mut panels, &reactor);
+                    // At once, even if it is a little old: the window is coming. A capture now
+                    // would keep it off the screen until it is over.
+                    view = match next.image.take() {
+                        Some(image) if next.show(&image, &mut panels) => {
+                            next.next = Instant::now() + LIVE_PAUSE;
+                            Some(next)
+                        }
+                        _ => next.refresh(&mut panels, &reactor),
+                    };
                 }
                 Some(Job::Hide(space)) => {
                     if let Some(panel) = panels.get_mut(&space) {
@@ -782,11 +798,22 @@ fn show(
     image: &CGImage,
     until: Instant,
 ) -> Result<(), CgsWindowError> {
+    let shown = panel(panels, space, screen, scale)?.show(image, until);
+    if shown.is_err() {
+        panels.remove(&space);
+    }
+    shown
+}
+
+fn panel(
+    panels: &mut HashMap<SpaceId, Panel>,
+    space: SpaceId,
+    screen: CGRect,
+    scale: f64,
+) -> Result<&mut Panel, CgsWindowError> {
     let kept = panels.remove(&space).filter(|p| (p.frame, p.scale) == (screen, scale));
-    let mut panel = kept.map_or_else(|| Panel::new(screen, scale), Ok)?;
-    panel.show(image, until)?;
-    panels.insert(space, panel);
-    Ok(())
+    let panel = kept.map_or_else(|| Panel::new(screen, scale), Ok)?;
+    Ok(panels.entry(space).or_insert(panel))
 }
 
 fn others(windows: &[OnScreen], placed: &HashMap<u32, bool>) -> Vec<(u32, CGRect)> {
@@ -832,6 +859,8 @@ struct Panel {
     root: Retained<CALayer>,
     frame: CGRect,
     scale: f64,
+    /// What it shows once on screen.
+    image: Option<CFRetained<CGImage>>,
     /// When it has to go at the latest, while it is on screen.
     until: Option<Instant>,
 }
@@ -848,14 +877,23 @@ impl Panel {
         root.setFrame(bounds);
         root.setContentsScale(scale);
         let surface = WindowSurface::new_scaled(window.id(), bounds, &root, scale)?;
-        Ok(Self { surface, window, root, frame, scale, until: None })
+        Ok(Self { surface, window, root, frame, scale, image: None, until: None })
     }
 
-    fn show(&mut self, image: &CGImage, until: Instant) -> Result<(), CgsWindowError> {
+    fn load(&mut self, image: &CGImage) -> Result<(), CgsWindowError> {
+        if self.image.as_deref().is_some_and(|loaded| std::ptr::eq(loaded, image)) {
+            return Ok(());
+        }
         if let Some(space) = CGImage::color_space(Some(image)) {
             self.surface.set_color_space(&space)?;
         }
         self.set_contents(Some(image.as_ref()));
+        self.image = Some(image.retain());
+        Ok(())
+    }
+
+    fn show(&mut self, image: &CGImage, until: Instant) -> Result<(), CgsWindowError> {
+        self.load(image)?;
         self.window.order_above(None)?;
         self.until = Some(until);
         Ok(())
@@ -864,6 +902,8 @@ impl Panel {
     fn hide(&mut self) {
         if self.until.take().is_some() {
             let _ = self.window.order_out();
+        }
+        if self.image.take().is_some() {
             self.set_contents(None);
         }
     }

@@ -403,7 +403,10 @@ impl WmController {
                         continue;
                     }
                     let info = AppInfo::from(&*app);
-                    if !app.isFinishedLaunching() {
+                    // Some finish launching long before they show a window.
+                    if app.launchDate().is_none_or(|at| {
+                        -at.timeIntervalSinceNow() < STARTUP_LAUNCH_TIMEOUT.as_secs_f64()
+                    }) {
                         self.events_tx.send(Event::ApplicationStarting(app.pid(), info.clone()));
                     }
                     self.consider_app(app, info, AppDiscoverySource::Process, Some(deadline));

@@ -5845,7 +5845,16 @@ impl Reactor {
                 let main = self.main_window_tracker.app_main_window(pid);
                 let main = main.filter(|main| placed.iter().any(|(wid, _)| wid == main));
                 self.mark_urgent(changes, main.unwrap_or(placed[0].0));
+            } else if let Some((window, space)) = placed.iter().find_map(|&(_, space)| {
+                Some((self.stacked_windows(space).find(|wid| wid.pid == pid)?, space))
+            }) {
+                // What it opened here is in front of its other windows, but behind those of others.
+                self.reconcile_layout_event(changes, LayoutEvent::WindowFocused(space, window));
+                self.stage_layout_focus(changes, Vec::new(), window, Quiet::No);
             }
+            // The same for a window that it has yet to open here.
+            let focused = self.layout_manager.layout_engine.focused_window();
+            self.kept_focus = Some((pid, focused, Instant::now()));
         }
     }
 

@@ -565,10 +565,16 @@ fn an_app_that_opens_something_in_the_background_marks_its_workspace() {
             open(&mut reactor);
             assert!(reactor.urgent_windows.is_empty());
         }
+        let stack = first.then(|| vec![1, new_window().as_u32()]);
+        window_server::set_space_window_list_for_connection_override(stack);
         reactor.handle_event(mark());
+        window_server::set_space_window_list_for_connection_override(None);
         if !first {
             open(&mut reactor);
         }
         assert_eq!(reactor.urgent_windows.contains(&window), workspace == 1, "{workspace} {first}");
+        // On the workspace that is shown, it comes in front instead.
+        let focused = reactor.layout_manager.layout_engine.focused_window();
+        assert_eq!(focused == Some(window), workspace == 0, "{workspace} {first}");
     }
 }
