@@ -403,6 +403,9 @@ impl WmController {
                         continue;
                     }
                     let info = AppInfo::from(&*app);
+                    if !app.isFinishedLaunching() {
+                        self.events_tx.send(Event::ApplicationStarting(app.pid(), info.clone()));
+                    }
                     self.consider_app(app, info, AppDiscoverySource::Process, Some(deadline));
                 }
             }

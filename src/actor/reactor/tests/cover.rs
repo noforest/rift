@@ -6,7 +6,9 @@ use objc2_core_graphics::{
 };
 use test_log::test;
 
-use super::super::cover::{ACTIVE, Done, Job, Look, Still, is_whole_display, next_job, to_capture};
+use super::super::cover::{
+    ACTIVE, Done, Job, Look, Still, View, is_whole_display, next_job, to_capture,
+};
 use super::super::managers::HeldParks;
 use super::held_parks::{PARKED, SCREEN, app, one_window_per_workspace};
 use super::*;
@@ -521,6 +523,26 @@ fn a_live_image_lacks_only_the_windows_being_opened() {
     assert_eq!(live.to_capture(&windows), Some(vec![2, 3]));
     let hidden = OnScreen { protected: true, ..window(4, 1, 0) };
     assert_eq!(live.to_capture(&[hidden]), None);
+}
+
+#[test]
+fn an_image_stays_ready_for_the_next_app_once_a_window_is_hidden() {
+    let (_apps, mut reactor, jobs) = opening(1);
+    let info = reactor.apps[&1234].info.clone();
+    reactor.handle_loop_event(Event::ApplicationStarting(1234, info));
+    let Ok(Job::Ready(first)) = jobs.try_recv() else { panic!("no image ready") };
+    let mut second = first.clone();
+    second.pids = vec![5678];
+    let ready = |live| View::merge(None, live, None);
+
+    let mut alone = View::merge(Some(ready(first.clone())), first.clone(), Some(1));
+    assert!(!alone.awaits_another(), "its only app has its window");
+
+    let both = View::merge(Some(ready(first.clone())), second.clone(), None);
+    let mut both = View::merge(Some(both), first, Some(1));
+    assert!(both.awaits_another(), "the second app has no window yet");
+    let mut last = View::merge(Some(both), second, Some(2));
+    assert!(!last.awaits_another());
 }
 
 #[test]

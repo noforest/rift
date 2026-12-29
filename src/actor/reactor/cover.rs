@@ -562,8 +562,14 @@ pub(super) fn run(
             {
                 panel.hide();
             }
-            if let Some(Job::Switch { space, .. } | Job::Hide(space)) = &job {
-                view.take_if(|view| view.live.space == *space);
+            match &job {
+                Some(Job::Switch { space, .. }) => {
+                    view.take_if(|view| view.live.space == *space);
+                }
+                Some(Job::Hide(space)) => {
+                    view.take_if(|view| view.live.space == *space && !view.awaits_another());
+                }
+                _ => {}
             }
             match job {
                 None => {
@@ -651,26 +657,44 @@ pub(super) fn run(
 }
 
 /// A live image, on screen once there is a cover for it.
-struct View {
+pub(super) struct View {
     live: Live,
     cover: Option<u64>,
+    /// The apps whose window the cover hides.
+    opened: Vec<pid_t>,
     image: Option<CFRetained<CGImage>>,
     next: Instant,
 }
 
 impl View {
     /// Apps that open at the same time are hidden together.
-    fn merge(old: Option<View>, mut live: Live, cover: Option<u64>) -> Self {
+    pub(super) fn merge(old: Option<View>, mut live: Live, cover: Option<u64>) -> Self {
+        let mut opened = if cover.is_some() { live.pids.clone() } else { Vec::new() };
         let old = old.filter(|old| {
             old.live.space == live.space && (old.live.screen, old.live.scale) == (live.screen, live.scale)
         });
         let Some(old) = old else {
-            return Self { live, cover, image: None, next: Instant::now() };
+            return Self { live, cover, opened, image: None, next: Instant::now() };
         };
         live.pids.extend(old.live.pids);
+        opened.extend(old.opened);
         live.keep.extend(old.live.keep);
         live.until = live.until.max(old.live.until);
-        Self { live, cover: cover.or(old.cover), image: old.image, next: old.next }
+        Self {
+            live,
+            cover: cover.or(old.cover),
+            opened,
+            image: old.image,
+            next: old.next,
+        }
+    }
+
+    /// Without its cover, whether an image must stay ready for another app that starts.
+    pub(super) fn awaits_another(&mut self) -> bool {
+        self.cover = None;
+        self.live.pids.retain(|pid| !self.opened.contains(pid));
+        self.opened.clear();
+        !self.live.pids.is_empty()
     }
 
     fn renew(
@@ -777,8 +801,8 @@ pub(super) fn to_capture(windows: &[OnScreen], placed: &HashMap<u32, bool>) -> O
 }
 
 fn capture(ids: &[u32], screen: CGRect, scale: f64) -> Option<CFRetained<CGImage>> {
-    // Ignores the clip shape, at the best resolution.
-    const OPTIONS: u32 = (1 << 11) | (1 << 8);
+    // Ignores the clip shape, at the best resolution, with the edge macOS draws on windows.
+    const OPTIONS: u32 = (1 << 11) | (1 << 8) | 1;
     let images = unsafe {
         let count = ids.len() as i32;
         let images = SLSHWCaptureWindowList(*G_CONNECTION, ids.as_ptr(), count, OPTIONS);
