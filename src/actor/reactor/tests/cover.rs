@@ -504,6 +504,64 @@ fn a_window_bound_for_a_hidden_workspace_is_covered_until_it_is_parked() {
 }
 
 #[test]
+fn a_click_in_the_dock_keeps_an_image_ready_for_an_app_without_a_window() {
+    let click = |reactor: &mut Reactor, on| {
+        window_server::set_cursor_location_override(Some(CGPoint::new(500., 900.)));
+        window_server::TEST_WINDOW_AT_POINT.set(Some(on));
+        reactor.handle_loop_event(Event::FocusInput);
+        window_server::TEST_WINDOW_AT_POINT.set(None);
+        window_server::set_cursor_location_override(None);
+    };
+    let (_apps, mut reactor, jobs) = opening(1);
+    click(&mut reactor, WindowServerId::new(1));
+    assert!(jobs.try_recv().is_err());
+    click(&mut reactor, window_server::TEST_DOCK);
+    assert!(matches!(jobs.try_recv(), Ok(Job::Ready(live)) if live.pids == [1234]));
+    assert!(jobs.try_recv().is_err() && !is_up(&reactor));
+
+    let (_apps, mut reactor, jobs) = opening(0);
+    click(&mut reactor, window_server::TEST_DOCK);
+    assert!(jobs.try_recv().is_err());
+}
+
+#[test]
+fn a_window_is_covered_as_soon_as_it_is_made_or_comes_back() {
+    let made = |until| Event::WindowMade(space(), new_window(), 1234, until);
+    let (_apps, mut reactor, jobs) = opening(1);
+    let until = Instant::now() + Duration::from_millis(500);
+    reactor.handle_loop_event(made(until));
+    assert!(matches!(jobs.try_recv(), Ok(Job::Open(_, live)) if live.until == until));
+    assert!(is_up(&reactor));
+
+    // One that was only closed is not announced again.
+    let (_apps, mut reactor, jobs) = opening(1);
+    reactor.windows.set_window_server_space(new_window(), Some(space()));
+    reactor.handle_loop_event(Event::WindowServerUnhidden(new_window()));
+    assert!(matches!(jobs.try_recv(), Ok(Job::Open(..))));
+
+    let (_apps, mut reactor, jobs) = opening(0);
+    reactor.handle_loop_event(made(until));
+    assert!(jobs.try_recv().is_err() && !is_up(&reactor));
+}
+
+#[test]
+fn only_a_window_worth_covering_is_looked_for() {
+    let (_apps, mut reactor, jobs) = opening(1);
+    let info = reactor.apps[&1234].info.clone();
+    reactor.handle_loop_event(Event::ApplicationStarting(1234, info));
+    let Ok(Job::Ready(live)) = jobs.try_recv() else { panic!("no image ready") };
+    let window = |pid, layer, frame| {
+        let mut window = window_server::get_windows(&[new_window()]).remove(0);
+        (window.pid, window.layer, window.frame) = (pid, layer, frame);
+        live.opens(&window)
+    };
+    let strip = CGRect::new(CGPoint::ZERO, CGSize::new(1470., 33.));
+    assert!(window(1234, 0, SCREEN));
+    assert!(!window(1, 0, SCREEN) && !window(1234, 25, SCREEN));
+    assert!(!window(1234, 0, PARKED) && !window(1234, 0, strip));
+}
+
+#[test]
 fn a_window_that_opens_here_is_not_covered() {
     let (_apps, mut reactor, jobs) = opening(0);
     let info = reactor.apps[&1234].info.clone();

@@ -11,11 +11,11 @@ use nix::libc::{RTLD_DEFAULT, dlsym};
 use objc2_app_kit::NSWindowLevel;
 use objc2_application_services::AXError;
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
-    CGSize, Type, kCFBooleanTrue,
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRange, CFRetained, CFString, CFType, CGPoint,
+    CGRect, CGSize, Type, kCFBooleanTrue,
 };
 use objc2_core_graphics::{
-    CGError, CGEvent, CGWindowID, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
+    CGError, CGEvent, CGWindowID, CGWindowListCopyWindowInfo, CGWindowListCreate, CGWindowListOption, kCGNullWindowID,
     kCGWindowLayer, kCGWindowName, kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
     kCGWindowSharingState,
 };
@@ -592,6 +592,18 @@ pub(crate) fn on_screen_windows(screen: CGRect, top: i32) -> Vec<OnScreen> {
     list.iter().filter_map(window).collect()
 }
 
+/// Every window there is, on screen or not. Quick enough to be called every few ms.
+pub(crate) fn all_window_ids() -> Vec<u32> {
+    let Some(list) = CGWindowListCreate(CGWindowListOption::OptionAll, kCGNullWindowID) else {
+        return Vec::new();
+    };
+    // The values are the ids themselves, not objects.
+    let mut ids = vec![std::ptr::null(); list.count() as usize];
+    let range = CFRange { location: 0, length: list.count() };
+    unsafe { list.values(range, ids.as_mut_ptr()) };
+    ids.into_iter().map(|id: *const std::ffi::c_void| id as usize as u32).collect()
+}
+
 fn get_visible_windows_raw<T: Type>() -> CFRetained<CFArray<T>> {
     get_windows_raw(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
@@ -951,7 +963,12 @@ pub fn window_under_cursor() -> Option<WindowServerId> {
 }
 
 #[cfg(test)]
-pub fn window_level(_wid: u32) -> Option<NSWindowLevel> { Some(0) }
+pub(crate) const TEST_DOCK: WindowServerId = WindowServerId(99_000_020);
+
+#[cfg(test)]
+pub fn window_level(wid: u32) -> Option<NSWindowLevel> {
+    Some(if wid == TEST_DOCK.0 { 20 } else { 0 })
+}
 
 #[cfg(not(test))]
 pub fn window_level(wid: u32) -> Option<NSWindowLevel> {

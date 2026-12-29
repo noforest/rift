@@ -217,6 +217,9 @@ pub enum Event {
     WindowServerMoved,
     #[serde(skip)]
     CoverDone(cover::Done),
+    /// An app that opens made a window for this space, most often not shown yet.
+    #[serde(skip)]
+    WindowMade(SpaceId, WindowServerId, pid_t, Instant),
     #[serde(skip)]
     OverviewSelectWorkspace {
         display: String,
@@ -1298,6 +1301,12 @@ impl Reactor {
                 self.cover_done(done);
                 return;
             }
+            Event::WindowMade(space, id, pid, until) => {
+                self.cover_opening(space, id, pid, until);
+                // It may be parked already, and nothing else happen.
+                self.release_parks(Instant::now());
+                return;
+            }
             Event::WindowServerReordered(wsid) => {
                 self.note_reordered(wsid);
                 if !self.watches_self_raise(wsid) {
@@ -1510,6 +1519,7 @@ impl Reactor {
         // This signal only releases the lifecycle guard. Ordinary typing must
         // not commit camera presentations or trigger layout/focus side effects.
         if matches!(event, Event::FocusInput) {
+            self.prepare_reopening();
             self.focus_input();
             self.focus.resting_at = None;
             self.suppress_auto_workspace_switch_until_input = false;
@@ -2072,6 +2082,7 @@ impl Reactor {
                 if visible {
                     self.note_reordered(wsid);
                     self.learn_self_raise(changes, wsid);
+                    self.cover_reopening(wsid);
                 }
                 // WindowServer hidden/unhidden means ordered out/in, not AX
                 // minimization or application hiding. Keep lifecycle suspension
@@ -2125,11 +2136,11 @@ impl Reactor {
                     .filter(|(info, _, _)| tracked_window.is_none_or(|wid| wid.pid == info.pid));
                 if let Some((info, native, _)) = queried {
                     let space = resolved.unwrap_or(sid);
-                    if tracked_window.is_none()
-                        && info.layer == 0
-                        && matches!(kind, SpaceEventKind::User)
-                    {
-                        self.cover_opening(space, wsid, info.pid);
+                    // Its app may have told of it first.
+                    let hidden = tracked_window
+                        .is_none_or(|wid| self.window_in_non_active_workspace(space, wid));
+                    if hidden && info.layer == 0 && matches!(kind, SpaceEventKind::User) {
+                        self.cover_opening(space, wsid, info.pid, Instant::now() + cover::OPENING_LIMIT);
                     }
                     self.transient_focus.native(info.id, info.pid, space, native);
                     if let Some(wid) = tracked_window {
@@ -2706,7 +2717,9 @@ impl Reactor {
                 self.stack_finished(generation);
                 return Ok(());
             }
-            Event::FocusInput | Event::ApplicationStarting(..) => return Ok(()),
+            Event::FocusInput | Event::ApplicationStarting(..) | Event::WindowMade(..) => {
+                return Ok(());
+            }
             Event::ConfigUpdated(new_cfg) => {
                 if new_cfg.virtual_workspaces.mode == crate::common::config::WorkspaceMode::Global
                     && !crate::sys::screen::displays_have_separate_spaces()
